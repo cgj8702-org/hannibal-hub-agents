@@ -257,12 +257,15 @@ def handle_tier_1_programmatic(
     head_sha = (pr_data.get("head") or {}).get("sha", "") if isinstance(pr_data, dict) else ""
 
     # Automatic PR reviews gate: skip automatic reviews on PR lifecycle events unless enabled.
+    # A slash-command override (``/review``) bypasses this gate entirely.
     check_auto_review = _resolve_helper(
         "is_automatic_pr_review_enabled", is_automatic_pr_review_enabled
     )
     if (
-        canonical in GATED_EVENTS or canonical == "pull_request_review_requested"
-    ) and not check_auto_review():
+        (canonical in GATED_EVENTS or canonical == "pull_request_review_requested")
+        and not check_auto_review()
+        and not has_slash_override
+    ):
         logger.info(
             "Automatic PR review disabled (ENABLE_AUTOMATIC_PR_REVIEWS=%s); skipping %s for %s#%s",
             os.environ.get("ENABLE_AUTOMATIC_PR_REVIEWS", DEFAULT_ENABLE_AUTOMATIC_PR_REVIEWS),

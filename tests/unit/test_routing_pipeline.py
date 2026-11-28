@@ -300,7 +300,8 @@ class TestTier1ProgrammaticActions:
             status = processor._handle_tier_1_programmatic(
                 event, "pull_request.opened", "del-ci-fail"
             )
-            assert status == Tier1Status.TERMINAL
+            # Failed CI no longer blocks review — the review proceeds so PRs aren't stuck when CI is red.
+            assert status == Tier1Status.ADVANCE
 
     def test_duplicate_head_review_terminates_in_tier_1(self, processor: WebhookProcessor) -> None:
         """PR commit that already has a bot review terminates in Tier 1 (TERMINAL)."""
