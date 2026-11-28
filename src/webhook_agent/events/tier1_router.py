@@ -275,9 +275,9 @@ def handle_tier_1_programmatic(
         )
         return Tier1Status.TERMINAL
 
-    # CI gate: automatic reviews wait for pending CI. Failed CI no longer blocks
-    # review — the review proceeds so PRs aren't stuck when CI is red. A slash-command
-    # override (``/review``) bypasses the gate entirely.
+    # CI gate: automatic reviews wait for green CI. Failed CI blocks review —
+    # a new push or green re-run re-evaluates. A slash-command override (``/review``)
+    # bypasses the gate entirely.
     # This runs before the in-flight dedup claim below so that a deferred event does not
     # consume the claim and block the review once CI turns green.
     check_ci_enabled = _resolve_helper("is_ci_gate_enabled", is_ci_gate_enabled)
@@ -298,6 +298,14 @@ def handle_tier_1_programmatic(
                     pr_number,
                     head_sha[:7],
                     ci_state.value,
+                )
+                return Tier1Status.TERMINAL
+            if ci_state is CIState.FAIL:
+                logger.info(
+                    "CI gate: PR %s#%s (commit %s) CI failed; skipping review.",
+                    repo_name,
+                    pr_number,
+                    head_sha[:7],
                 )
                 return Tier1Status.TERMINAL
 

@@ -182,5 +182,4 @@ def test_tier1_router_failing_ci_gate_terminates():
         patch("webhook_agent.events.tier1_router.evaluate_ci", return_value=CIState.FAIL),
     ):
         status = handle_tier_1_programmatic(gh, payload, "pull_request.opened", "del-303")
-        # Failed CI no longer blocks review — the review proceeds so PRs aren't stuck when CI is red.
-        assert status == Tier1Status.ADVANCE
+        assert status == Tier1Status.TERMINAL
