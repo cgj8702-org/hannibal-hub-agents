@@ -245,11 +245,11 @@ def test_review_waits_while_ci_is_running(processor: WebhookProcessor) -> None:
     assert not is_reconciliation_claimed(build_reconciliation_cache_key(REPO, 7, SHA))
 
 
-def test_review_proceeds_when_ci_failed(processor: WebhookProcessor) -> None:
-    """Failed CI no longer blocks review — the review proceeds."""
+def test_review_skipped_when_ci_failed(processor: WebhookProcessor) -> None:
+    """Failed CI blocks review — skip silently. A new push or green re-run re-evaluates."""
     processor._gh = _gh([_run(conclusion="failure")])
     processor.process_event(_pr_event())
-    processor._agent_core.run.assert_called_once()
+    processor._agent_core.run.assert_not_called()
 
 
 @pytest.mark.parametrize("action", ["opened", "synchronize", "reopened", "ready_for_review"])
