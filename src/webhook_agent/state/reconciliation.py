@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from datetime import UTC, datetime
+import time
 
 RECONCILED_CACHE_TTL_SECONDS = 3600  # 1 hour
 
@@ -17,7 +17,7 @@ def try_claim_reconciliation(cache_key: str, now_ts: float | None = None) -> boo
     Guards against concurrent thread execution across background sweeps and
     worker routines. Returns True if the claim was successfully acquired.
     """
-    ts = now_ts if now_ts is not None else datetime.now(UTC).timestamp()
+    ts = now_ts if now_ts is not None else time.monotonic()
     with _RECONCILIATION_LOCK:
         expired = [
             k
@@ -42,7 +42,7 @@ def release_reconciliation_claim(cache_key: str) -> None:
 
 def is_reconciliation_claimed(cache_key: str, now_ts: float | None = None) -> bool:
     """Check if a reconciliation key is currently claimed without acquiring it."""
-    ts = now_ts if now_ts is not None else datetime.now(UTC).timestamp()
+    ts = now_ts if now_ts is not None else time.monotonic()
     with _RECONCILIATION_LOCK:
         if cache_key in _RECONCILED_PR_CACHE:
             if ts - _RECONCILED_PR_CACHE[cache_key] <= RECONCILED_CACHE_TTL_SECONDS:
