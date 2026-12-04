@@ -1164,7 +1164,7 @@ class TestBaseBranchMergeSync:
             ),
             patch("webhook_agent.processor.Github"),
             patch(
-                "webhook_agent.processor.is_base_branch_merge_sync",
+                "webhook_agent.events.tier1_router.is_base_branch_merge_sync",
                 return_value=True,
             ),
             patch("webhook_agent.processor.AgentCore") as mock_core_cls,
@@ -2414,7 +2414,7 @@ class TestWorkerReliability:
             patch("webhook_agent.processor._prefetch_previous_bot_reviews"),
             patch("webhook_agent.processor._add_eyes_reaction", return_value=None),
             patch(
-                "webhook_agent.processor.evaluate_dependency_fast_path",
+                "webhook_agent.events.tier1_router.evaluate_dependency_fast_path",
                 return_value=False,
             ),
             patch(

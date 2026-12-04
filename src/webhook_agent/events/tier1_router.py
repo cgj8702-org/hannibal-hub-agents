@@ -13,12 +13,10 @@ from __future__ import annotations
 
 import logging
 import os
-import sys
 import uuid
 from collections.abc import Callable
 from enum import Enum
 from typing import Any
-from unittest.mock import NonCallableMock
 
 import httpx
 from github import GithubException
@@ -74,18 +72,6 @@ class Tier1Status(Enum):
     ADVANCE = "advance"  # Preconditions passed; advance to Tier 2 LLM delegation
 
 
-def _resolve_helper(name: str, default_fn: Any) -> Any:
-    """Resolve helper function from tier1_router or webhook_agent.processor if patched by tests."""
-    if isinstance(default_fn, NonCallableMock) or hasattr(default_fn, "assert_called"):
-        return default_fn
-    proc = sys.modules.get("webhook_agent.processor")
-    if proc is not None and hasattr(proc, name):
-        val = getattr(proc, name)
-        if val is not default_fn:
-            return val
-    return default_fn
-
-
 def handle_ci_completed(
     gh: Any,
     payload: dict[str, Any],
@@ -104,10 +90,7 @@ def handle_ci_completed(
     if not repo_name or not head_sha:
         return
 
-    check_auto_enabled = _resolve_helper(
-        "is_automatic_pr_review_enabled", is_automatic_pr_review_enabled
-    )
-    if not check_auto_enabled():
+    if not is_automatic_pr_review_enabled():
         logger.info(
             "CI gate: automatic reviews disabled (ENABLE_AUTOMATIC_PR_REVIEWS=%s); ignoring check_suite for %s",
             os.environ.get("ENABLE_AUTOMATIC_PR_REVIEWS", DEFAULT_ENABLE_AUTOMATIC_PR_REVIEWS),
@@ -123,8 +106,7 @@ def handle_ci_completed(
         )
         return
 
-    get_pr_numbers = _resolve_helper("pr_numbers_for_suite", pr_numbers_for_suite)
-    for number in get_pr_numbers(gh, repo_name, suite):
+    for number in pr_numbers_for_suite(gh, repo_name, suite):
         try:
             review_if_ci_green(gh, repo_name, number, head_sha, process_event_fn)
         except Exception:
@@ -143,20 +125,19 @@ def review_if_ci_green(
     if pr.state != "open" or pr.head.sha != head_sha:
         return  # closed, or a newer push superseded this commit (its own CI will report)
 
-    eval_ci_fn = _resolve_helper("evaluate_ci", evaluate_ci)
-    if eval_ci_fn(gh, repo_name, head_sha) is not CIState.PASS:
+    if evaluate_ci(gh, repo_name, head_sha) is not CIState.PASS:
         return
 
-    last_review_fn = _resolve_helper("last_bot_review_sha", last_bot_review_sha)
-    reviewed_head, last_reviewed_sha = last_review_fn(pr, head_sha)
+    reviewed_head, last_reviewed_sha = last_bot_review_sha(pr, head_sha)
     if reviewed_head:
         return
 
     logger.info(
         "CI gate: CI green for %s#%s (%s); starting review.", repo_name, number, head_sha[:7]
     )
-    build_event_fn = _resolve_helper("build_review_event", build_review_event)
-    event = build_event_fn(pr, repo_name, head_sha, last_reviewed_sha, f"ci-gate-{uuid.uuid4()}")
+    event = build_review_event(
+        pr, repo_name, head_sha, last_reviewed_sha, f"ci-gate-{uuid.uuid4()}"
+    )
     process_event_fn(event, ci_verified=True)
 
 
@@ -190,8 +171,9 @@ def handle_tier_1_programmatic(
         return Tier1Status.TERMINAL
     repo_name: str = raw_repo_name
 
-    check_merge_sync = _resolve_helper("is_base_branch_merge_sync", is_base_branch_merge_sync)
-    if event_key == "pull_request.synchronize" and check_merge_sync(gh, repo_name, payload):
+    if event_key == "pull_request.synchronize" and is_base_branch_merge_sync(
+        gh, repo_name, payload
+    ):
         raw = payload.get("raw_payload") or {}
         pr_data = raw.get("pull_request") or {}
         pr_number = pr_data.get("number", "unknown")
@@ -283,12 +265,9 @@ def handle_tier_1_programmatic(
 
     # Automatic PR reviews gate: skip automatic reviews on PR lifecycle events unless enabled.
     # A slash-command override (``/review``) bypasses this gate entirely.
-    check_auto_review = _resolve_helper(
-        "is_automatic_pr_review_enabled", is_automatic_pr_review_enabled
-    )
     if (
         (canonical in GATED_EVENTS or canonical in _REVIEW_REQUESTED_EVENTS)
-        and not check_auto_review()
+        and not is_automatic_pr_review_enabled()
         and not has_slash_override
     ):
         logger.info(
@@ -305,8 +284,6 @@ def handle_tier_1_programmatic(
     # bypasses the gate entirely.
     # This runs before the in-flight dedup claim below so that a deferred event does not
     # consume the claim and block the review once CI turns green.
-    check_ci_enabled = _resolve_helper("is_ci_gate_enabled", is_ci_gate_enabled)
-    eval_ci_fn = _resolve_helper("evaluate_ci", evaluate_ci)
     if (
         not ci_verified
         and canonical in GATED_EVENTS
@@ -314,8 +291,8 @@ def handle_tier_1_programmatic(
         and pr_num_int is not None
         and not has_slash_override
     ):
-        if check_ci_enabled():
-            ci_state = eval_ci_fn(gh, repo_name, head_sha)
+        if is_ci_gate_enabled():
+            ci_state = evaluate_ci(gh, repo_name, head_sha)
             if ci_state is CIState.PENDING:
                 logger.info(
                     "CI gate: PR %s#%s (commit %s) CI is %s; not reviewing now.",
@@ -363,8 +340,7 @@ def handle_tier_1_programmatic(
                     live_head_sha[:7],
                 )
                 return Tier1Status.TERMINAL
-            last_review_fn = _resolve_helper("last_bot_review_sha", last_bot_review_sha)
-            already_reviewed, _ = last_review_fn(live_pr, head_sha)
+            already_reviewed, _ = last_bot_review_sha(live_pr, head_sha)
             if already_reviewed:
                 logger.info(
                     "Skipping duplicate bot review for %s#%s at head %s (already reviewed)",
@@ -412,13 +388,12 @@ def handle_tier_1_programmatic(
                 try_claim_reconciliation,
             )
 
-            claim_fn = _resolve_helper("try_claim_reconciliation", try_claim_reconciliation)
             audit_cache_key = build_reconciliation_cache_key(repo_name, pr_number, head_sha)
             is_proactive_or_resume = str(delivery_id).startswith(
                 ("proactive-reconcile-", "resume-")
             )
             if not is_proactive_or_resume:
-                if not claim_fn(audit_cache_key):
+                if not try_claim_reconciliation(audit_cache_key):
                     logger.info(
                         "🔒 In-Flight Audit Deduplication: PR %s#%s (commit %s) is already in-flight or reviewed. Skipping duplicate webhook execution.",
                         repo_name,
@@ -432,10 +407,7 @@ def handle_tier_1_programmatic(
     # Deterministic Fast-Path for automated Dependabot / lockfile PRs (0 LLM calls)
     try:
         if not dry_run and is_pr_event and pr_number is not None:
-            eval_dep_fast_path = _resolve_helper(
-                "evaluate_dependency_fast_path", evaluate_dependency_fast_path
-            )
-            if eval_dep_fast_path(
+            if evaluate_dependency_fast_path(
                 gh=gh,
                 repo_name=repo_name,
                 payload=payload,
@@ -449,10 +421,7 @@ def handle_tier_1_programmatic(
         if claimed_audit_cache_key:
             from webhook_agent.state.reconciliation import release_reconciliation_claim
 
-            release_fn = _resolve_helper(
-                "release_reconciliation_claim", release_reconciliation_claim
-            )
-            release_fn(claimed_audit_cache_key)
+            release_reconciliation_claim(claimed_audit_cache_key)
             payload.pop("_claimed_audit_cache_key", None)
         raise
 
