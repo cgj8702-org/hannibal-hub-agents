@@ -644,7 +644,7 @@ async def before_tool_callback(
     # When single-turn review is active (ENABLE_SINGLE_TURN_REVIEW=1 and single_turn_review=True),
     # surgical AST enclosing scopes and compiler findings are pre-compiled and inlined into Turn 1,
     # permitting immediate review submission without exploratory tool calls.
-    single_turn_active = os.environ.get("ENABLE_SINGLE_TURN_REVIEW", "1") == "1" and bool(
+    single_turn_active = os.environ.get("ENABLE_SINGLE_TURN_REVIEW", "0") == "1" and bool(
         tool_context.state.get("single_turn_review")
         or tool_context.state.get("user:single_turn_review")
     )

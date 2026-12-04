@@ -237,7 +237,7 @@ async def _execute_adk_runner(
             is_single_turn = (
                 single_turn_review
                 if single_turn_review is not None
-                else (os.environ.get("ENABLE_SINGLE_TURN_REVIEW", "1") == "1")
+                else (os.environ.get("ENABLE_SINGLE_TURN_REVIEW", "0") == "1")
             )
 
             if has_submitted_review:
@@ -967,7 +967,7 @@ def execute_agent_event(
     # Initialize deterministic_state with populated event_data values
     deterministic_state = {
         "is_code_audit": is_code_audit,
-        "single_turn_review": os.environ.get("ENABLE_SINGLE_TURN_REVIEW", "1") == "1",
+        "single_turn_review": os.environ.get("ENABLE_SINGLE_TURN_REVIEW", "0") == "1",
         "model_name": agent._current_model_name,
         "active_model": agent._current_model_name,
         "repo_full_name": repo_full_name,
@@ -1391,7 +1391,7 @@ def execute_agent_event(
         if (
             policy.mode == Mode.FORMAL_AUDIT or is_comment_reconciliation
         ) and not has_review_action:
-            single_turn_enabled = os.environ.get("ENABLE_SINGLE_TURN_REVIEW", "1") == "1" and (
+            single_turn_enabled = os.environ.get("ENABLE_SINGLE_TURN_REVIEW", "0") == "1" and (
                 final_session.state.get("single_turn_review", True)
                 if final_session and hasattr(final_session, "state")
                 else True

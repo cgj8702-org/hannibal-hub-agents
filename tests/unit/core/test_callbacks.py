@@ -869,12 +869,16 @@ async def test_before_tool_callback_typed_review_tools_investigation_gate() -> N
 
 
 @pytest.mark.anyio
-async def test_before_tool_callback_single_turn_review_bypasses_investigation_gate() -> None:
-    """When single_turn_review=True, review submission tools are allowed on Turn 1 without prior exploration."""
+async def test_before_tool_callback_single_turn_review_bypasses_investigation_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When ENABLE_SINGLE_TURN_REVIEW=1 and single_turn_review=True, review submission tools are allowed on Turn 1."""
     from unittest.mock import MagicMock
 
     from webhook_agent.core.callbacks import before_tool_callback
     from webhook_agent.core.policy import Mode
+
+    monkeypatch.setenv("ENABLE_SINGLE_TURN_REVIEW", "1")
 
     for tool_name in ["submit_initial_review", "submit_sync_review", "review"]:
         tool = MagicMock()
