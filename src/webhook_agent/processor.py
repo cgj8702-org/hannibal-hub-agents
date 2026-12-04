@@ -10,10 +10,8 @@ Key responsibilities:
 * Normalise GitHub webhook events into a small set of canonical categories.
 * Decide whether an event should be processed based on its canonical
   value and a set of known noisy events.
-* Delegate to :class:`AgentCore` for the actual agent execution.
-
-The implementation deliberately avoids importing heavy packages until the
-``process_event`` method is called.
+* Delegate execution through Tier 1 deterministic checks and Tier 2
+  :class:`WebhookAgent` runs.
 """
 
 from __future__ import annotations
@@ -138,7 +136,6 @@ def _env_int(name: str, default: int) -> int:
 __all__ = [
     "SUPPRESSED_EVENT_NAMES",
     "SUPPRESSED_PR_METADATA_ACTIONS",
-    "AgentCore",
     "Tier1Status",
     "WebhookProcessor",
     "_add_eyes_reaction",
@@ -281,66 +278,9 @@ def _extract_log_context(payload: dict[str, Any]) -> dict[str, str]:
     }
 
 
-class AgentCore:
-    """Entry point for webhook event processing and LLM agent lifecycle.
-
-    Inlined from `agent_core.py` as part of Phase 1 of the Master Modularization
-    Blueprint to flatten the indirection cascade (worker -> processor -> WebhookAgent).
-
-    Maintains a strict separation of concerns:
-    - WebhookProcessor governs HTTP delivery ingestion, dedup, and event routing.
-    - AgentCore encapsulates execution lifecycle, trace propagation, and WebhookAgent invocation.
-    - Future modularization (Phase 3) extracts prefetch and fast paths into separate modules
-      (`pr_context.py`, `fast_path.py`) to prevent module bloat.
-    """
-
-    def __init__(self, gh_client: Any = None, dry_run: bool = False) -> None:
-        self.gh = gh_client
-        self.dry_run = dry_run
-        self._webhook_agent = WebhookAgent(dry_run=dry_run)
-
-    def run(
-        self,
-        event_data: dict[str, Any],
-        repo_full_name: str,
-        trace_id: str | None = None,
-        gh_client: Any = None,
-    ) -> list[ActionResult]:
-        """Process a normalized event through the ADK-powered agent.
-
-        Delegates all planning and execution to WebhookAgent.
-        """
-        trace_id = trace_id or generate_trace_id()
-
-        core_logger.debug(
-            "🧠 Starting ADK agent processing (trace: %s, repo: %s)",
-            trace_id[-4:],
-            repo_full_name,
-        )
-
-        core_logger.debug(
-            "🧠 Processing event via ADK agent (trace: %s, repo: %s)",
-            trace_id[-4:],
-            repo_full_name,
-        )
-
-        gh = gh_client if gh_client is not None else self.gh
-        if gh is not None:
-            event_data["gh_client"] = gh
-
-        results = self._webhook_agent.plan_and_execute(
-            event_data=event_data,
-            gh_client=gh,
-            trace_id=trace_id,
-        )
-
-        core_logger.debug(
-            "🧠 ADK agent processing completed (trace: %s, result_count: %d)",
-            trace_id[-4:],
-            len(results) if results else 0,
-        )
-
-        return results
+# ---------------------------------------------------------------------------
+# Webhook Processor
+# ---------------------------------------------------------------------------
 
 
 class WebhookProcessor:
@@ -395,7 +335,7 @@ class WebhookProcessor:
         # session/memory services inside WebhookAgent are constructed exactly
         # once and reused for the lifetime of this worker process, instead of
         # being discarded and rebuilt on every event.
-        self._agent_core: AgentCore | None = None
+        self._webhook_agent: WebhookAgent | None = None
         self._gh: Github | None = None
         self._managed_gh: Github | None = None
         self._gh_token_expires_at: float | None = None
@@ -446,14 +386,41 @@ class WebhookProcessor:
         self._gh_token_expires_at = None
         self._force_github_token_refresh = True
 
-    def _get_agent_core(self) -> AgentCore:
-        """Return or lazily construct the AgentCore singleton."""
-        if self._agent_core is None:
-            self._agent_core = AgentCore(
-                gh_client=self.gh,
-                dry_run=self.dry_run,
-            )
-        return self._agent_core
+    def _get_webhook_agent(self) -> WebhookAgent:
+        """Return or lazily construct the WebhookAgent singleton."""
+        if self._webhook_agent is None:
+            self._webhook_agent = WebhookAgent(dry_run=self.dry_run)
+        return self._webhook_agent
+
+    def _run_agent(
+        self,
+        event_data: dict[str, Any],
+        repo_full_name: str,
+        trace_id: str | None = None,
+        gh_client: Any = None,
+    ) -> list[ActionResult]:
+        """Process a normalized event through the ADK-powered WebhookAgent."""
+        trace_id = trace_id or generate_trace_id()
+        core_logger.debug(
+            "🧠 Starting ADK agent processing (trace: %s, repo: %s)",
+            trace_id[-4:],
+            repo_full_name,
+        )
+        gh = gh_client if gh_client is not None else self.gh
+        if gh is not None:
+            event_data["gh_client"] = gh
+
+        results = self._get_webhook_agent().plan_and_execute(
+            event_data=event_data,
+            gh_client=gh,
+            trace_id=trace_id,
+        )
+        core_logger.debug(
+            "🧠 ADK agent processing completed (trace: %s, result_count: %d)",
+            trace_id[-4:],
+            len(results) if results else 0,
+        )
+        return results
 
     # ---------------------------------------------------------------------------
     # Routing and Perimeter Filtering (delegated to webhook_agent.events)
@@ -494,27 +461,28 @@ class WebhookProcessor:
         """Process a Pub/Sub payload.
 
         Logs the canonical event, filters duplication and bot events,
-        and delegates execution to AgentCore.
+        and delegates execution to WebhookAgent.
         """
         payload = dict(payload)
         if isinstance(payload.get("raw_payload"), dict):
             payload["raw_payload"] = dict(payload["raw_payload"])
         event_key = self.route_event(payload)
-        ctx = _extract_log_context(payload)
         if event_key == "unknown":
             logger.debug(
                 "Unknown event (event_name=%s, delivery_id=%s)",
                 payload.get("event_name"),
                 payload.get("delivery_id"),
             )
+        if not self.should_process_event(payload):
+            return
+
+        ctx = _extract_log_context(payload)
         logger.debug(
             "Processing event: %s [repo=%s, delivery_id=%s]",
             event_key,
             ctx["repo"],
             ctx["delivery_id"],
         )
-        if not self.should_process_event(payload):
-            return
 
         delivery_id = payload.get("delivery_id", "unknown")
         if delivery_id != "unknown":
@@ -548,7 +516,7 @@ class WebhookProcessor:
         payload["canonical"] = event_key
 
         try:
-            self._dispatch_event(payload, event_key, delivery_id, ci_verified=ci_verified)
+            self._dispatch_event(payload, event_key, delivery_id, ci_verified=ci_verified, ctx=ctx)
         except Exception:
             if delivery_id != "unknown":
                 self._processed_deliveries.pop(delivery_id, None)
@@ -582,12 +550,14 @@ class WebhookProcessor:
         payload: dict[str, Any],
         event_key: str,
         delivery_id: str,
+        *,
+        ctx: dict[str, str] | None = None,
     ) -> None:
         """Execute Tier 2 bounded LLM delegation, releasing any Tier 1 claim unless kept."""
         audit_cache_key: str | None = payload.pop("_claimed_audit_cache_key", None)
         keep_claim = False
         try:
-            keep_claim = self._execute_tier_2_llm(payload, event_key, delivery_id)
+            keep_claim = self._execute_tier_2_llm(payload, event_key, delivery_id, ctx=ctx)
         finally:
             if audit_cache_key and not keep_claim:
                 _release_audit_claim(audit_cache_key)
@@ -597,10 +567,11 @@ class WebhookProcessor:
         payload: dict[str, Any],
         event_key: str,
         delivery_id: str,
+        *,
+        ctx: dict[str, str] | None = None,
     ) -> bool:
         """Run Tier 2 prefetch and agent execution; return True to keep any Tier 1 claim."""
         gh = self.gh
-        agent = self._get_agent_core()
         raw_repo = payload.get("repository")
         if not isinstance(raw_repo, dict) and isinstance(payload.get("raw_payload"), dict):
             raw_repo = payload["raw_payload"].get("repository")
@@ -609,7 +580,7 @@ class WebhookProcessor:
             logger.warning("No repository found in event payload for Tier 2 dispatch")
             return False
         repo_name: str = raw_repo_name
-        ctx = _extract_log_context(payload)
+        ctx = ctx or _extract_log_context(payload)
         dry_run = (os.environ.get("DRY_RUN", "0") in ("1", "true", "True")) or self.dry_run
 
         raw = payload.get("raw_payload") or {}
@@ -723,7 +694,7 @@ class WebhookProcessor:
             eyes_reaction = _add_eyes_reaction(gh, repo_name, payload)
 
         try:
-            results = agent.run(payload, repo_name, gh_client=gh)
+            results = self._run_agent(payload, repo_name, gh_client=gh)
         except Exception:
             if not dry_run and eyes_reaction is not None:
                 _remove_eyes_reaction(gh, repo_name, payload, reaction=eyes_reaction)
@@ -754,15 +725,8 @@ class WebhookProcessor:
                 tool_name = getattr(r, "tool", "")
                 tool_label = f" (tool: {tool_name})" if tool_name else ""
                 raw_act_result = getattr(r, "action_result", None)
-                if (
-                    raw_act_result is None
-                    and isinstance(msg, str)
-                    and msg.startswith("tool executed: ")
-                ):
-                    import ast
-
-                    with contextlib.suppress(Exception):
-                        raw_act_result = ast.literal_eval(msg[len("tool executed: ") :])
+                if raw_act_result is None:
+                    raw_act_result = getattr(r, "data", None)
                 if raw_act_result is None:
                     raw_act_result = msg
 
@@ -844,6 +808,7 @@ class WebhookProcessor:
         delivery_id: str,
         *,
         ci_verified: bool = False,
+        ctx: dict[str, str] | None = None,
     ) -> None:
         """Dispatch an event through Tier 1 (deterministic programmatic action) and Tier 2 (LLM delegation)."""
         tier1_status = self._handle_tier_1_programmatic(
@@ -852,4 +817,4 @@ class WebhookProcessor:
         if tier1_status != Tier1Status.ADVANCE:
             return
 
-        self._dispatch_tier_2_llm(payload, event_key, delivery_id)
+        self._dispatch_tier_2_llm(payload, event_key, delivery_id, ctx=ctx)

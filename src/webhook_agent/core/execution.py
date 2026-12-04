@@ -197,6 +197,7 @@ async def _execute_adk_runner(
                                 success=is_success,
                                 detail=f"tool executed: {response.response}",
                                 action_result=resp_data,
+                                data=dict(resp_data) if isinstance(resp_data, dict) else None,
                             )
                         )
 

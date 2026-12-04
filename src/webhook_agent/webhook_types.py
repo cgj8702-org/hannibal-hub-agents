@@ -20,3 +20,4 @@ class ActionResult:
     success: bool
     detail: str
     action_result: Any = None
+    data: dict[str, Any] | None = None

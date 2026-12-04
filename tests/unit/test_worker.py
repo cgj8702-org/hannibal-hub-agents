@@ -579,7 +579,7 @@ class TestShouldProcessEvent:
             ),
             patch("webhook_agent.processor.save_cached_token"),
             patch("webhook_agent.processor.Github"),
-            patch("webhook_agent.processor.AgentCore"),
+            patch("webhook_agent.processor.WebhookAgent"),
             caplog.at_level(logging.WARNING),
         ):
             self.processor.process_event(ev)
@@ -606,11 +606,11 @@ class TestShouldProcessEvent:
                 return_value=MagicMock(token="fake"),
             ),
             patch("webhook_agent.processor.Github"),
-            patch("webhook_agent.processor.AgentCore") as mock_core_cls,
+            patch("webhook_agent.processor.WebhookAgent") as mock_core_cls,
             caplog.at_level(logging.DEBUG),
         ):
             mock_agent = MagicMock()
-            mock_agent.run.return_value = [mock_result]
+            mock_agent.plan_and_execute.return_value = [mock_result]
             mock_core_cls.return_value = mock_agent
 
             self.processor.process_event(ev)
@@ -650,13 +650,13 @@ class TestAgentCoreSingleton:
         with (
             patch("webhook_agent.processor.load_cached_token") as mock_load_token,
             patch("webhook_agent.processor.Github") as mock_github_cls,
-            patch("webhook_agent.processor.AgentCore") as mock_agent_core_cls,
+            patch("webhook_agent.processor.WebhookAgent") as mock_agent_core_cls,
         ):
             mock_load_token.return_value = MagicMock(token="fake-token")
             mock_github_cls.return_value = MagicMock()
 
             mock_agent_core_instance = MagicMock()
-            mock_agent_core_instance.run.return_value = []
+            mock_agent_core_instance.plan_and_execute.return_value = []
             mock_agent_core_cls.return_value = mock_agent_core_instance
 
             processor = WebhookProcessor()
@@ -669,7 +669,7 @@ class TestAgentCoreSingleton:
             assert mock_agent_core_cls.call_count == 1
 
             # Both events must have been dispatched through that SAME instance.
-            assert mock_agent_core_instance.run.call_count == 2
+            assert mock_agent_core_instance.plan_and_execute.call_count == 2
 
 
 class TestAddEyesReaction:
@@ -1167,7 +1167,7 @@ class TestBaseBranchMergeSync:
                 "webhook_agent.events.tier1_router.is_base_branch_merge_sync",
                 return_value=True,
             ),
-            patch("webhook_agent.processor.AgentCore") as mock_core_cls,
+            patch("webhook_agent.processor.WebhookAgent") as mock_core_cls,
             patch("webhook_agent.processor._add_eyes_reaction") as mock_eyes,
             caplog.at_level(logging.DEBUG),
         ):
@@ -1176,7 +1176,7 @@ class TestBaseBranchMergeSync:
 
             processor.process_event(ev)
 
-            mock_agent.run.assert_not_called()
+            mock_agent.plan_and_execute.assert_not_called()
             mock_eyes.assert_not_called()
             assert "Suppressed pull_request.synchronize for PR #125" in caplog.text
 
@@ -1305,7 +1305,7 @@ class TestBaseBranchMergeSync:
             },
         }
 
-        processor._agent_core = MagicMock()
+        processor._webhook_agent = MagicMock()
 
         with patch("webhook_agent.review.fast_path._submit_formal_review") as mock_submit_review:
             mock_submit_review.return_value = ("Approved PR #195", True)
@@ -1317,7 +1317,7 @@ class TestBaseBranchMergeSync:
             call_kwargs = mock_submit_review.call_args[1]
             assert call_kwargs["event"] == "APPROVE"
             assert "pypdf" in call_kwargs["body"]
-            processor._agent_core.run.assert_not_called()
+            processor._webhook_agent.plan_and_execute.assert_not_called()
 
     def test_process_event_in_flight_deduplication_skips_duplicate_webhook(self, monkeypatch):
         from unittest.mock import MagicMock
@@ -1335,8 +1335,8 @@ class TestBaseBranchMergeSync:
         mock_repo.get_pull.return_value = mock_pr
 
         processor._gh = mock_gh
-        processor._agent_core = MagicMock()
-        processor._agent_core.run.return_value = []
+        processor._webhook_agent = MagicMock()
+        processor._webhook_agent.plan_and_execute.return_value = []
 
         payload1 = {
             "canonical": "pull_request.opened",
@@ -1356,7 +1356,7 @@ class TestBaseBranchMergeSync:
 
         # First delivery acquires claim and executes agent.run
         processor.process_event(payload1)
-        assert processor._agent_core.run.call_count == 1
+        assert processor._webhook_agent.plan_and_execute.call_count == 1
 
         payload2 = {
             "canonical": "pull_request.opened",
@@ -1376,7 +1376,7 @@ class TestBaseBranchMergeSync:
 
         # Duplicate delivery with different delivery_id for the same commit is skipped
         processor.process_event(payload2)
-        assert processor._agent_core.run.call_count == 1
+        assert processor._webhook_agent.plan_and_execute.call_count == 1
 
     def test_process_event_failed_run_releases_reconciliation_claim(self, monkeypatch):
         from unittest.mock import MagicMock
@@ -1400,9 +1400,9 @@ class TestBaseBranchMergeSync:
         mock_pr.head.sha = "commit_sha_fail"
         mock_repo.get_pull.return_value = mock_pr
         processor._gh = mock_gh
-        processor._agent_core = MagicMock()
+        processor._webhook_agent = MagicMock()
         # Simulate retry exhaustion failure returning ActionResult(success=False)
-        processor._agent_core.run.return_value = [
+        processor._webhook_agent.plan_and_execute.return_value = [
             ActionResult(tool="plan", success=False, detail="Model unavailable after retries")
         ]
 
@@ -1446,8 +1446,8 @@ class TestBaseBranchMergeSync:
 
         processor = WebhookProcessor()
         processor._gh = MagicMock()
-        processor._agent_core = MagicMock()
-        processor._agent_core.run.return_value = []
+        processor._webhook_agent = MagicMock()
+        processor._webhook_agent.plan_and_execute.return_value = []
 
         # Simulate proactive sweep acquiring claim prior to event dispatch
         cache_key = build_reconciliation_cache_key(
@@ -1473,7 +1473,7 @@ class TestBaseBranchMergeSync:
 
         # Synthetic proactive delivery is not rejected by processor's in-flight check
         processor.process_event(payload)
-        assert processor._agent_core.run.call_count == 1
+        assert processor._webhook_agent.plan_and_execute.call_count == 1
 
     def test_process_event_releases_claim_on_agent_exception(self, monkeypatch):
         from unittest.mock import MagicMock
@@ -1491,8 +1491,8 @@ class TestBaseBranchMergeSync:
 
         processor = WebhookProcessor()
         processor._gh = MagicMock()
-        processor._agent_core = MagicMock()
-        processor._agent_core.run.side_effect = RuntimeError("Simulated crash")
+        processor._webhook_agent = MagicMock()
+        processor._webhook_agent.plan_and_execute.side_effect = RuntimeError("Simulated crash")
 
         cache_key = build_reconciliation_cache_key("cgj8702-org/hannibal-hub", 312, "sha_crash_555")
 
@@ -1524,7 +1524,7 @@ class TestBaseBranchMergeSync:
         monkeypatch.setenv("ENABLE_AUTOMATIC_PR_REVIEWS", "1")
         processor = WebhookProcessor()
         processor._gh = MagicMock()
-        processor._agent_core = MagicMock()
+        processor._webhook_agent = MagicMock()
 
         payload = {
             "canonical": "pull_request.opened",
@@ -1570,8 +1570,10 @@ class TestBaseBranchMergeSync:
             mock_prefetch_diff.assert_not_called()
             mock_prefetch_inline.assert_not_called()
             mock_prefetch_reviews.assert_not_called()
-            assert processor._agent_core.run.call_count == 1
-            forwarded_payload = processor._agent_core.run.call_args[0][0]
+            assert processor._webhook_agent.plan_and_execute.call_count == 1
+            forwarded_payload = processor._webhook_agent.plan_and_execute.call_args.kwargs[
+                "event_data"
+            ]
             assert forwarded_payload.get("resumed_checkpoint") == mock_checkpoint
             assert forwarded_payload.get("precompiled_dossier") == "Cached Dossier Text"
             assert forwarded_payload["raw_payload"].get("pr_diff") == "diff --git a/foo b/foo"
@@ -1585,7 +1587,7 @@ class TestBaseBranchMergeSync:
 
         processor = WebhookProcessor()
         processor._gh = MagicMock()
-        processor._agent_core = MagicMock()
+        processor._webhook_agent = MagicMock()
 
         payload = {
             "canonical": "pull_request.opened",
@@ -1607,8 +1609,8 @@ class TestBaseBranchMergeSync:
             processor.process_event(payload)
             assert mock_prefetch_diff.call_count == 0
             mock_prefetch_diff.assert_not_called()
-            assert processor._agent_core.run.call_count == 0
-            processor._agent_core.run.assert_not_called()
+            assert processor._webhook_agent.plan_and_execute.call_count == 0
+            processor._webhook_agent.plan_and_execute.assert_not_called()
 
     def test_process_event_defers_when_live_head_verification_fails(self, caplog):
         """When live-head verification lookup fails with an exception, process_event must defer rather than review stale data."""
@@ -1620,7 +1622,7 @@ class TestBaseBranchMergeSync:
         mock_repo.get_pull.side_effect = RuntimeError("GitHub API connection error")
         mock_gh.get_repo.return_value = mock_repo
         processor._gh = mock_gh
-        processor._agent_core = MagicMock()
+        processor._webhook_agent = MagicMock()
 
         payload = {
             "canonical": "pull_request.opened",
@@ -1647,7 +1649,7 @@ class TestBaseBranchMergeSync:
         ):
             processor.process_event(payload)
             mock_prefetch_diff.assert_not_called()
-            processor._agent_core.run.assert_not_called()
+            processor._webhook_agent.plan_and_execute.assert_not_called()
             assert "Could not verify live PR head" in caplog.text
             assert "deferring to avoid reviewing stale data" in caplog.text
 
@@ -1703,7 +1705,7 @@ class TestBaseBranchMergeSync:
 
         processor = WebhookProcessor()
         processor._gh = MagicMock()
-        processor._agent_core = MagicMock()
+        processor._webhook_agent = MagicMock()
 
         for canonical, event_name, action in [
             ("pull_request.opened", "pull_request", "opened"),
@@ -1729,8 +1731,8 @@ class TestBaseBranchMergeSync:
             }
             processor.process_event(payload)
 
-        assert processor._agent_core.run.call_count == 0
-        processor._agent_core.run.assert_not_called()
+        assert processor._webhook_agent.plan_and_execute.call_count == 0
+        processor._webhook_agent.plan_and_execute.assert_not_called()
 
     def test_process_event_runs_review_on_explicit_comment_when_auto_review_disabled(
         self, monkeypatch
@@ -1742,8 +1744,8 @@ class TestBaseBranchMergeSync:
 
         processor = WebhookProcessor()
         processor._gh = MagicMock()
-        processor._agent_core = MagicMock()
-        processor._agent_core.run.return_value = []
+        processor._webhook_agent = MagicMock()
+        processor._webhook_agent.plan_and_execute.return_value = []
 
         payload = {
             "canonical": "issue_comment.created",
@@ -1767,8 +1769,8 @@ class TestBaseBranchMergeSync:
         }
 
         processor.process_event(payload)
-        assert processor._agent_core.run.call_count == 1
-        processor._agent_core.run.assert_called_once()
+        assert processor._webhook_agent.plan_and_execute.call_count == 1
+        processor._webhook_agent.plan_and_execute.assert_called_once()
 
 
 class TestPubSubLeaseExtender:
@@ -2371,8 +2373,6 @@ class TestWorkerReliability:
         """process_event copies caller payload so retries never inherit stale keys or stale gh_client."""
         from unittest.mock import MagicMock, patch
 
-        from webhook_agent.processor import AgentCore
-
         monkeypatch.setenv("ENABLE_AUTOMATIC_PR_REVIEWS", "1")
         monkeypatch.setenv("REVIEW_WAIT_FOR_CI", "0")
         processor = WebhookProcessor()
@@ -2380,7 +2380,7 @@ class TestWorkerReliability:
         fresh_gh = MagicMock(name="fresh_gh")
         processor._gh = old_gh
 
-        core = AgentCore(gh_client=old_gh, dry_run=True)
+        processor.dry_run = True
         seen_clients: list[Any] = []
 
         def _fake_plan_and_execute(event_data, gh_client, trace_id):
@@ -2389,9 +2389,8 @@ class TestWorkerReliability:
                 raise RuntimeError("transient dispatch error")
             return []
 
-        core._webhook_agent = MagicMock()
-        core._webhook_agent.plan_and_execute.side_effect = _fake_plan_and_execute
-        processor._agent_core = core
+        processor._webhook_agent = MagicMock()
+        processor._webhook_agent.plan_and_execute.side_effect = _fake_plan_and_execute
 
         original_payload = {
             "delivery_id": "del-retry-copy-1",
@@ -2462,8 +2461,8 @@ class TestWorkerReliability:
         mock_pr.head.sha = "sha_recovered_1"
         mock_gh.get_repo.return_value.get_pull.return_value = mock_pr
         processor._gh = mock_gh
-        processor._agent_core = MagicMock()
-        processor._agent_core.run.return_value = [
+        processor._webhook_agent = MagicMock()
+        processor._webhook_agent.plan_and_execute.return_value = [
             ActionResult(tool="read_file", success=False, detail="File not found"),
             ActionResult(
                 tool="review",
@@ -2535,7 +2534,7 @@ class TestWorkerReliability:
         mock_pr.head.sha = "sha_closed_prefetch"
         mock_gh.get_repo.return_value.get_pull.return_value = mock_pr
         processor._gh = mock_gh
-        processor._agent_core = MagicMock()
+        processor._webhook_agent = MagicMock()
 
         def _mark_closed_during_prefetch(gh, repo, ev):
             ev["raw_payload"]["pull_request"]["state"] = "closed"
@@ -2577,7 +2576,7 @@ class TestWorkerReliability:
         ):
             processor.process_event(payload)
 
-        processor._agent_core.run.assert_not_called()
+        processor._webhook_agent.plan_and_execute.assert_not_called()
         assert is_reconciliation_claimed(cache_key) is False
         clear_reconciliation_cache()
 
@@ -2598,7 +2597,7 @@ class TestWorkerReliability:
 
         processor = WebhookProcessor()
         processor._gh = MagicMock()
-        processor._agent_core = MagicMock()
+        processor._webhook_agent = MagicMock()
 
         # 1. Missing repository early return
         key_no_repo = "owner/repo#318#sha1"

@@ -414,14 +414,13 @@ class TestPipelineDispatch:
             patch.object(processor, "_dispatch_tier_2_llm") as mock_tier_2,
         ):
             processor._dispatch_event(event, "pull_request.opened", "del-2")
-            mock_tier_2.assert_called_once_with(event, "pull_request.opened", "del-2")
+            mock_tier_2.assert_called_once_with(event, "pull_request.opened", "del-2", ctx=None)
 
     def test_dispatch_tier_2_skips_when_missing_pr_or_issue_number(
         self, processor: WebhookProcessor
     ) -> None:
         """Events without an associated PR or issue number do not dispatch to AgentCore."""
-        mock_agent = MagicMock()
-        with patch.object(processor, "_get_agent_core", return_value=mock_agent):
+        with patch.object(processor, "_run_agent") as mock_run:
             payload = _base_event(
                 "custom",
                 "action",
@@ -429,4 +428,4 @@ class TestPipelineDispatch:
                 extra_raw={"repository": {"full_name": "cgj8702-org/test-repo"}},
             )
             processor._dispatch_tier_2_llm(payload, "custom.action", "del-123")
-            mock_agent.run.assert_not_called()
+            mock_run.assert_not_called()
