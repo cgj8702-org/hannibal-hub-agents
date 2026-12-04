@@ -19,6 +19,9 @@ from google.cloud import pubsub_v1
 
 logger = logging.getLogger(__name__)
 
+# Stay safely below Pub/Sub's 10 MB hard message limit.
+MAX_PUBSUB_PAYLOAD_BYTES = int(9.5 * 1024 * 1024)
+
 # Events dropped at the perimeter before they ever cost a Pub/Sub round trip.
 #
 # The first three cannot be unsubscribed (GitHub delivers them to every App);
@@ -152,15 +155,16 @@ def normalize_payload(
 
 
 def _attribute(value: Any) -> str:
-    """Render a Pub/Sub attribute.
-
-    Attribute values must be non-empty strings, and ``None`` must not become the literal
-    ``"None"``.
-    """
+    """Render a Pub/Sub attribute, returning ``""`` for ``None``."""
     return "" if value is None else str(value)
 
 
-def _publish(normalized: dict[str, Any], delivery_id: str, event_type: str) -> None:
+def _publish(
+    normalized: dict[str, Any],
+    delivery_id: str,
+    event_type: str,
+    payload_bytes: bytes | None = None,
+) -> None:
     """Publish the normalized envelope, with a bounded wait."""
     publisher = _get_publisher()
     if PUBSUB_TOPIC.startswith("projects/"):
@@ -170,10 +174,11 @@ def _publish(normalized: dict[str, Any], delivery_id: str, event_type: str) -> N
 
     repository = normalized.get("repository")
     repository_full_name = repository.get("full_name", "") if isinstance(repository, dict) else ""
+    data = payload_bytes if payload_bytes is not None else json.dumps(normalized).encode("utf-8")
 
     future = publisher.publish(
         topic,
-        json.dumps(normalized).encode("utf-8"),
+        data,
         delivery_id=delivery_id,
         event_name=event_type,
         action=_attribute(normalized.get("action")),
@@ -239,10 +244,21 @@ def github_webhook_router(request: Any) -> tuple[str | dict[str, Any], int]:
     if event_type in PERIMETER_FILTER_EVENTS or body_class == "installation":
         return "Event acknowledged and dropped by perimeter filter", 202
 
-    # 4. Publish.
+    # 4. Publish (guard against Pub/Sub's 10 MB hard limit).
     normalized = normalize_payload(event_type, body, delivery_id)
+    envelope_bytes = json.dumps(normalized).encode("utf-8")
+    if len(envelope_bytes) > MAX_PUBSUB_PAYLOAD_BYTES:
+        logger.warning(
+            "Dropping oversized webhook payload (%d bytes > %d bytes) (delivery=%s event=%s)",
+            len(envelope_bytes),
+            MAX_PUBSUB_PAYLOAD_BYTES,
+            delivery_id,
+            event_type,
+        )
+        return "Event acknowledged and dropped: payload exceeds Pub/Sub size limit", 202
+
     try:
-        _publish(normalized, delivery_id, event_type)
+        _publish(normalized, delivery_id, event_type, payload_bytes=envelope_bytes)
     except Exception:
         logger.exception("Publish failed (delivery=%s event=%s)", delivery_id, event_type)
         return "Internal Server Error", 500
