@@ -395,6 +395,7 @@ def handle_tier_1_programmatic(
             return Tier1Status.TERMINAL
 
     # In-Flight Audit Deduplication: prevent concurrent webhook processing for the same PR commit
+    claimed_audit_cache_key: str | None = None
     if is_pr_event and pr_number is not None and head_sha:
         if (
             canonical
@@ -416,29 +417,43 @@ def handle_tier_1_programmatic(
             is_proactive_or_resume = str(delivery_id).startswith(
                 ("proactive-reconcile-", "resume-")
             )
-            if not is_proactive_or_resume and not claim_fn(audit_cache_key):
-                logger.info(
-                    "🔒 In-Flight Audit Deduplication: PR %s#%s (commit %s) is already in-flight or reviewed. Skipping duplicate webhook execution.",
-                    repo_name,
-                    pr_number,
-                    head_sha[:7],
-                )
-                return Tier1Status.TERMINAL
+            if not is_proactive_or_resume:
+                if not claim_fn(audit_cache_key):
+                    logger.info(
+                        "🔒 In-Flight Audit Deduplication: PR %s#%s (commit %s) is already in-flight or reviewed. Skipping duplicate webhook execution.",
+                        repo_name,
+                        pr_number,
+                        head_sha[:7],
+                    )
+                    return Tier1Status.TERMINAL
+                claimed_audit_cache_key = audit_cache_key
+                payload["_claimed_audit_cache_key"] = claimed_audit_cache_key
 
     # Deterministic Fast-Path for automated Dependabot / lockfile PRs (0 LLM calls)
-    if not dry_run and is_pr_event and pr_number is not None:
-        eval_dep_fast_path = _resolve_helper(
-            "evaluate_dependency_fast_path", evaluate_dependency_fast_path
-        )
-        if eval_dep_fast_path(
-            gh=gh,
-            repo_name=repo_name,
-            payload=payload,
-            raw=raw,
-            pr_data=pr_data,
-            pr_number=pr_number,
-            dry_run=dry_run,
-        ):
-            return Tier1Status.TERMINAL
+    try:
+        if not dry_run and is_pr_event and pr_number is not None:
+            eval_dep_fast_path = _resolve_helper(
+                "evaluate_dependency_fast_path", evaluate_dependency_fast_path
+            )
+            if eval_dep_fast_path(
+                gh=gh,
+                repo_name=repo_name,
+                payload=payload,
+                raw=raw,
+                pr_data=pr_data,
+                pr_number=pr_number,
+                dry_run=dry_run,
+            ):
+                return Tier1Status.TERMINAL
+    except Exception:
+        if claimed_audit_cache_key:
+            from webhook_agent.state.reconciliation import release_reconciliation_claim
+
+            release_fn = _resolve_helper(
+                "release_reconciliation_claim", release_reconciliation_claim
+            )
+            release_fn(claimed_audit_cache_key)
+            payload.pop("_claimed_audit_cache_key", None)
+        raise
 
     return Tier1Status.ADVANCE

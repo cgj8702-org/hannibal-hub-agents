@@ -323,3 +323,64 @@ def test_tier1_router_live_pr_check_terminates_on_permanent_404():
     ):
         status = handle_tier_1_programmatic(gh, payload, "pull_request.opened", "del-404")
         assert status == Tier1Status.TERMINAL
+
+
+def test_tier1_router_sets_claimed_key_and_releases_on_fast_path_error(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Tier 1 records acquired claim key on payload and releases it if fast-path raises."""
+    from webhook_agent.state.reconciliation import (
+        build_reconciliation_cache_key,
+        clear_reconciliation_cache,
+        is_reconciliation_claimed,
+    )
+
+    clear_reconciliation_cache()
+    monkeypatch.setenv("ENABLE_AUTOMATIC_PR_REVIEWS", "1")
+    monkeypatch.setenv("REVIEW_WAIT_FOR_CI", "0")
+
+    gh = MagicMock()
+    live_pr = MagicMock()
+    live_pr.state = "open"
+    live_pr.head.sha = "abc1234"
+    gh.get_repo.return_value.get_pull.return_value = live_pr
+
+    payload = {
+        "repository": {"full_name": "owner/repo"},
+        "canonical": "pull_request.opened",
+        "raw_payload": {
+            "pull_request": {
+                "number": 210,
+                "state": "open",
+                "head": {"sha": "abc1234"},
+            }
+        },
+    }
+    cache_key = build_reconciliation_cache_key("owner/repo", 210, "abc1234")
+
+    with (
+        patch("webhook_agent.events.tier1_router.last_bot_review_sha", return_value=(False, "")),
+        patch(
+            "webhook_agent.events.tier1_router.evaluate_dependency_fast_path",
+            side_effect=RuntimeError("fast-path boom"),
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="fast-path boom"):
+            handle_tier_1_programmatic(gh, payload, "pull_request.opened", "del-claim-err")
+
+    assert is_reconciliation_claimed(cache_key) is False
+    assert "_claimed_audit_cache_key" not in payload
+
+    with (
+        patch("webhook_agent.events.tier1_router.last_bot_review_sha", return_value=(False, "")),
+        patch(
+            "webhook_agent.events.tier1_router.evaluate_dependency_fast_path",
+            return_value=False,
+        ),
+    ):
+        status = handle_tier_1_programmatic(gh, payload, "pull_request.opened", "del-claim-ok")
+
+    assert status == Tier1Status.ADVANCE
+    assert payload.get("_claimed_audit_cache_key") == cache_key
+    assert is_reconciliation_claimed(cache_key) is True
+    clear_reconciliation_cache()
