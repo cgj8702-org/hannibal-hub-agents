@@ -3095,3 +3095,37 @@ def test_transient_error_without_meaningful_writeback_clears_results_before_retr
     assert len(results) == 1
     assert results[0].tool == "review"
     assert results[0].action_result == "Formal review submitted"
+
+
+def test_abort_agent_execution_skips_finalize_and_mark_completed() -> None:
+    """AbortAgentExecution short-circuits without calling _submit_deterministic_review or mark_completed."""
+    from webhook_agent.core.cancellation import AbortAgentExecution
+
+    mock_agent = _make_mock_execution_agent()
+
+    async def _runner_abort(*args: Any, **kwargs: Any) -> None:
+        kwargs["emitted_texts"].append("Code Review\nVerdict: APPROVE")
+        raise AbortAgentExecution("PR is closed")
+
+    with (
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_completed"
+        ) as mock_mark_done,
+        patch("webhook_agent.core.execution._submit_formal_review") as mock_submit,
+        patch("webhook_agent.core.execution._execute_adk_runner", side_effect=_runner_abort),
+    ):
+        results = execute_agent_event(
+            agent=mock_agent,
+            event_data=_make_pr_audit_event(),
+            gh_client=MagicMock(),
+            trace_id="trace-abort-short-circuit",
+        )
+
+    mock_submit.assert_not_called()
+    mock_mark_done.assert_not_called()
+    assert any(r.tool == "skip_closed_pr" and r.success for r in results)

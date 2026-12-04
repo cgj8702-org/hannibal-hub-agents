@@ -798,6 +798,7 @@ def execute_agent_event(
     rate_limited = False
     fatal_error: Exception | None = None
     post_writeback_error = False
+    short_circuited = False
 
     # Snapshot guard: the prefetched diff reflects the live PR head, which may have
     # moved past the commit this event targets. Auditing a mixed pair (diff from
@@ -974,13 +975,8 @@ def execute_agent_event(
     }
 
     async def _run() -> None:
-        nonlocal \
-            results, \
-            final_session, \
-            user_message, \
-            rate_limited, \
-            fatal_error, \
-            post_writeback_error
+        nonlocal results, final_session, user_message, rate_limited
+        nonlocal fatal_error, post_writeback_error, short_circuited
         last_error = None
         agent._attempted_model_names = {agent._normalize_model_name(agent._current_model_name)}
 
@@ -1190,6 +1186,8 @@ def execute_agent_event(
                         trace_id[-4:],
                         e,
                     )
+                    short_circuited = True
+                    emitted_texts.clear()
                     results.append(
                         ActionResult(
                             tool="skip_closed_pr",
@@ -1333,7 +1331,7 @@ def execute_agent_event(
             )
 
     def _finalize_results() -> None:
-        if rate_limited or fatal_error is not None or post_writeback_error:
+        if rate_limited or fatal_error is not None or post_writeback_error or short_circuited:
             return
         review_submission_tools = {"review", "submit_initial_review", "submit_sync_review"}
         has_review_action = any(r.tool in review_submission_tools and r.success for r in results)
