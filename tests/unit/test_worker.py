@@ -1570,10 +1570,14 @@ class TestBaseBranchMergeSync:
             mock_prefetch_diff.assert_not_called()
             mock_prefetch_inline.assert_not_called()
             mock_prefetch_reviews.assert_not_called()
-            assert payload.get("resumed_checkpoint") == mock_checkpoint
-            assert payload.get("precompiled_dossier") == "Cached Dossier Text"
-            assert payload["raw_payload"].get("pr_diff") == "diff --git a/foo b/foo"
             assert processor._agent_core.run.call_count == 1
+            forwarded_payload = processor._agent_core.run.call_args[0][0]
+            assert forwarded_payload.get("resumed_checkpoint") == mock_checkpoint
+            assert forwarded_payload.get("precompiled_dossier") == "Cached Dossier Text"
+            assert forwarded_payload["raw_payload"].get("pr_diff") == "diff --git a/foo b/foo"
+            assert "resumed_checkpoint" not in payload
+            assert "precompiled_dossier" not in payload
+            assert "pr_diff" not in payload["raw_payload"]
 
     def test_process_event_skips_prefetch_when_pr_closed(self):
         """When PR payload indicates closed state, process_event must skip prefetch and agent execution."""
@@ -2297,3 +2301,109 @@ class TestWorkerReliability:
         # Without DLQ, message should not be acked on failure to allow retry
         assert mock_subscriber.acknowledge.call_count == 0
         mock_subscriber.acknowledge.assert_not_called()
+
+    def test_gh_token_missing_or_invalid_expires_at_sets_fallback_and_no_eternal_bypass(self):
+        """Missing/invalid expires_at uses a 50-minute fallback and token-backed clients never cache forever."""
+        import time
+        from unittest.mock import MagicMock, patch
+
+        processor = WebhookProcessor()
+        token_missing_expiry = MagicMock(token="tok-missing", expires_at=None)
+        token_bad_expiry = MagicMock(token="tok-bad", expires_at="not-an-iso-date")
+        token_fresh = MagicMock(token="tok-fresh", expires_at="2099-01-01T00:00:00Z")
+
+        before = time.time()
+        with (
+            patch(
+                "webhook_agent.processor.load_cached_token",
+                side_effect=[token_missing_expiry, token_bad_expiry, token_fresh],
+            ),
+            patch("webhook_agent.processor.Github") as mock_github_cls,
+        ):
+            mock_github_cls.side_effect = [MagicMock(), MagicMock(), MagicMock()]
+            first = processor.gh
+            assert processor._gh_token_expires_at is not None
+            assert before + 2950 <= processor._gh_token_expires_at <= time.time() + 3010
+
+            # Token-backed client cannot bypass refresh even if _gh_token_expires_at is cleared to None.
+            processor._gh_token_expires_at = None
+            second = processor.gh
+            assert second is not first
+            assert processor._gh_token_expires_at is not None
+            assert before + 2950 <= processor._gh_token_expires_at <= time.time() + 3010
+
+            # Once within the 60s expiry window, accessing .gh refreshes again.
+            processor._gh_token_expires_at = time.time() + 30
+            third = processor.gh
+            assert third is not second
+            assert mock_github_cls.call_count == 3
+
+    def test_process_event_shallow_copy_and_gh_client_refresh_on_retry(self, monkeypatch):
+        """process_event copies caller payload so retries never inherit stale keys or stale gh_client."""
+        from unittest.mock import MagicMock, patch
+
+        from webhook_agent.processor import AgentCore
+
+        monkeypatch.setenv("ENABLE_AUTOMATIC_PR_REVIEWS", "1")
+        monkeypatch.setenv("REVIEW_WAIT_FOR_CI", "0")
+        processor = WebhookProcessor()
+        old_gh = MagicMock(name="old_gh")
+        fresh_gh = MagicMock(name="fresh_gh")
+        processor._gh = old_gh
+
+        core = AgentCore(gh_client=old_gh, dry_run=True)
+        seen_clients: list[Any] = []
+
+        def _fake_plan_and_execute(event_data, gh_client, trace_id):
+            seen_clients.append((event_data.get("gh_client"), gh_client))
+            if len(seen_clients) == 1:
+                raise RuntimeError("transient dispatch error")
+            return []
+
+        core._webhook_agent = MagicMock()
+        core._webhook_agent.plan_and_execute.side_effect = _fake_plan_and_execute
+        processor._agent_core = core
+
+        original_payload = {
+            "delivery_id": "del-retry-copy-1",
+            "event_name": "pull_request",
+            "action": "opened",
+            "sender": {"login": "developer"},
+            "repository": {"full_name": "owner/repo"},
+            "raw_payload": {
+                "pull_request": {
+                    "number": 55,
+                    "state": "open",
+                    "head": {"sha": "sha55abc"},
+                }
+            },
+        }
+
+        with (
+            patch("webhook_agent.processor._prefetch_pr_diff"),
+            patch("webhook_agent.processor._prefetch_inline_comment_context"),
+            patch("webhook_agent.processor._prefetch_previous_bot_reviews"),
+            patch("webhook_agent.processor._add_eyes_reaction", return_value=None),
+            patch(
+                "webhook_agent.processor.evaluate_dependency_fast_path",
+                return_value=False,
+            ),
+            patch(
+                "webhook_agent.events.tier1_router.last_bot_review_sha",
+                return_value=(False, ""),
+            ),
+        ):
+            with pytest.raises(RuntimeError, match="transient dispatch error"):
+                processor.process_event(original_payload)
+
+            assert "canonical" not in original_payload
+            assert "gh_client" not in original_payload
+
+            # Even if caller dict happened to carry a stale gh_client, AgentCore.run overwrites it.
+            original_payload["gh_client"] = old_gh
+            processor._gh = fresh_gh
+            processor.process_event(original_payload)
+
+        assert seen_clients[0] == (old_gh, old_gh)
+        assert seen_clients[1] == (fresh_gh, fresh_gh)
+        assert original_payload["gh_client"] is old_gh

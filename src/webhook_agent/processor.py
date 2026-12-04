@@ -316,7 +316,7 @@ class AgentCore:
         )
 
         gh = gh_client if gh_client is not None else self.gh
-        if gh is not None and "gh_client" not in event_data:
+        if gh is not None:
             event_data["gh_client"] = gh
 
         results = self._webhook_agent.plan_and_execute(
@@ -388,16 +388,23 @@ class WebhookProcessor:
         # being discarded and rebuilt on every event.
         self._agent_core: AgentCore | None = None
         self._gh: Github | None = None
+        self._managed_gh: Github | None = None
         self._gh_token_expires_at: float | None = None
         self._force_github_token_refresh = False
 
     @property
     def gh(self) -> Github:
         """Return an authenticated Github client, creating or loading cached installation token."""
-        if self._gh is not None and (
-            self._gh_token_expires_at is None or time.time() < self._gh_token_expires_at - 60
-        ):
-            return self._gh
+        # Preserve directly injected test doubles unless an expiry timestamp was attached,
+        # while never bypassing expiry validation for token-backed clients created here.
+        if self._gh is not None:
+            if self._gh is not self._managed_gh and self._gh_token_expires_at is None:
+                return self._gh
+            if (
+                self._gh_token_expires_at is not None
+                and time.time() < self._gh_token_expires_at - 60
+            ):
+                return self._gh
         inst_token = (
             None if self._force_github_token_refresh else load_cached_token(self.installation_id)
         )
@@ -408,23 +415,25 @@ class WebhookProcessor:
             save_cached_token(self.installation_id, inst_token)
             self._force_github_token_refresh = False
         self._gh = Github(auth=Auth.Token(inst_token.token))
+        self._managed_gh = self._gh
         expires_at = getattr(inst_token, "expires_at", None)
+        parsed_expiry: float | None = None
         if expires_at:
-            try:
-                self._gh_token_expires_at = (
+            with contextlib.suppress(AttributeError, TypeError, ValueError):
+                parsed_expiry = (
                     datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
                     .astimezone(UTC)
                     .timestamp()
                 )
-            except (AttributeError, TypeError, ValueError):
-                self._gh_token_expires_at = None
-        else:
-            self._gh_token_expires_at = None
+        self._gh_token_expires_at = (
+            parsed_expiry if parsed_expiry is not None else time.time() + 3000
+        )
         return self._gh
 
     def invalidate_github_client(self) -> None:
         """Discard the cached client after an authentication failure."""
         self._gh = None
+        self._managed_gh = None
         self._gh_token_expires_at = None
         self._force_github_token_refresh = True
 
@@ -478,6 +487,9 @@ class WebhookProcessor:
         Logs the canonical event, filters duplication and bot events,
         and delegates execution to AgentCore.
         """
+        payload = dict(payload)
+        if isinstance(payload.get("raw_payload"), dict):
+            payload["raw_payload"] = dict(payload["raw_payload"])
         event_key = self.route_event(payload)
         ctx = _extract_log_context(payload)
         if event_key == "unknown":
