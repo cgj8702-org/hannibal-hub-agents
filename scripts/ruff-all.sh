@@ -1,7 +1,7 @@
 #!/bin/bash
 # Clinical Linting, Formatting & Type Checking
 
-VENV_BIN="/home/carly/coding/synced-repos-cgj8702/hannibal/hannibal-hub-agents/.venv/bin"
+VENV_BIN="/home/carly/repos/hannibal-hub-agents/.venv/bin"
 if [ -x "$VENV_BIN/ruff" ]; then
     RUFF="$VENV_BIN/ruff"
     MYPY="$VENV_BIN/mypy"

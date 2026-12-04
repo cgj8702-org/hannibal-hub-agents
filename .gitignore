@@ -74,6 +74,7 @@ logs_*.json
 .claude/
 .ocr/
 CLAUDE.md
+.mailmap
 
 # Documents & binary artifacts
 *.pdf
