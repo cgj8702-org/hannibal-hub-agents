@@ -106,3 +106,55 @@ def test_critic_engine_filter_issues_custom_min_confidence() -> None:
     survivors = critic.filter_issues(issues, min_confidence=5)
     assert len(survivors) == 1
     assert survivors[0].description == "Issue A"
+
+
+def test_critic_engine_partition_candidates_preserves_medium_confidence() -> None:
+    """partition_candidates keeps >=8 as critical, demotes 5..7 to minor, and drops <5 and NIT."""
+    from webhook_agent.review.schemas import CandidateFinding
+
+    critic = CriticEngine(min_confidence=8)
+    candidates = [
+        CandidateFinding(
+            id="crit",
+            file_path="src/a.py",
+            line_number=10,
+            severity="HIGH",
+            confidence_score=9,
+            title="Unhandled KeyError",
+            description="Direct dict indexing can crash",
+            verify_steps="Look in another file (caller.py:12) verified via read_file",
+        ),
+        CandidateFinding(
+            id="med",
+            file_path="src/b.py",
+            line_number=22,
+            severity="MEDIUM",
+            confidence_score=6,
+            title="Missing boundary check",
+            description="Empty input returns incorrect sentinel",
+            verify_steps="Trace call path from caller.py:30",
+        ),
+        CandidateFinding(
+            id="low",
+            file_path="src/c.py",
+            line_number=30,
+            severity="LOW",
+            confidence_score=4,
+            title="Speculative concern",
+            description="Too low confidence",
+        ),
+        CandidateFinding(
+            id="nit",
+            file_path="src/d.py",
+            line_number=40,
+            severity="NIT",
+            confidence_score=10,
+            title="Whitespace",
+            description="Blank line",
+        ),
+    ]
+
+    crit_survivors, minor_survivors = critic.partition_candidates(candidates)
+    assert [c.path for c in crit_survivors] == ["src/a.py"]
+    assert [m.path for m in minor_survivors] == ["src/b.py"]
+    assert "Missing boundary check" in minor_survivors[0].description

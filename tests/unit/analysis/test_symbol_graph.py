@@ -527,6 +527,29 @@ def test_evaluate_contract_integrity_breaking_signature_without_callers():
     assert "SUSPECTED: Breaking signature change detected on 'api_v2'" in item.notes
 
 
+def test_evaluate_contract_integrity_ignores_test_function_signature_changes() -> None:
+    """Signature changes on test_* functions or tests/ modules with 0 broken callers should not WARN."""
+    test_diff = SignatureDiff(
+        symbol_name="test_helper_behavior",
+        file_path="tests/unit/core/test_callbacks.py",
+        old_sig=None,
+        new_sig=None,
+        is_breaking=True,
+        reasons=["Required fixture 'monkeypatch' was added."],
+    )
+    test_report = SymbolImpactReport(
+        symbol_name="test_helper_behavior",
+        file_path="tests/unit/core/test_callbacks.py",
+        sig_diff=test_diff,
+        total_call_sites_found=0,
+        broken_call_sites=[],
+        compatible_call_sites=[],
+    )
+    item = evaluate_contract_integrity([test_report])
+    assert item.dimension == "Contract Integrity"
+    assert item.status == "PASS"
+
+
 def test_evaluate_contract_integrity_pass():
     report = SymbolImpactReport(
         symbol_name="safe_func",

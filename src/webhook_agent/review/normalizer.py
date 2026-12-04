@@ -35,8 +35,8 @@ def clean_field_string(val: Any) -> Any:
 
 
 NOT_CHEAP_MARKERS = re.compile(
-    r"\btrace\b|\bassum\w*\b|consider the case|if an attacker|"
-    r"\bsimulat\w*\b|\bimagine\b|run the code|execute\b|another file|"
+    r"\bassum\w*\b|consider the case|if an attacker|"
+    r"\bsimulat\w*\b|\bimagine\b|run the code|execute\b|"
     r"\bgrep the repo\b|across (the )?(repo|codebase)",
     re.IGNORECASE,
 )

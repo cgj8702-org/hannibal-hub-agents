@@ -1014,7 +1014,18 @@ def evaluate_contract_integrity(
             notes=f"SUSPECTED: {category} may be affected: {citation_str}.",
         )
 
-    breaking_diffs = [rep for rep in reports if rep.sig_diff and rep.sig_diff.is_breaking]
+    def _is_test_symbol_report(rep: SymbolImpactReport) -> bool:
+        norm = rep.file_path.replace("\\", "/").lstrip("./")
+        is_test_path = (
+            norm.startswith("tests/") or "/tests/" in norm or Path(norm).name.startswith("test_")
+        )
+        return is_test_path or rep.symbol_name.startswith("test_")
+
+    breaking_diffs = [
+        rep
+        for rep in reports
+        if rep.sig_diff and rep.sig_diff.is_breaking and not _is_test_symbol_report(rep)
+    ]
     if breaking_diffs:
         sym_names = [f"'{r.symbol_name}'" for r in breaking_diffs[:3]]
         sym_str = ", ".join(sym_names)

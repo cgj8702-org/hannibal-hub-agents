@@ -47,13 +47,13 @@ class CriticEngine:
         self.diff_text = diff_text
         self.addressability_checker.update_diff(diff_text)
 
-    def evaluate_candidate(
+    def _prepare_verified_candidate(
         self,
         candidate: CandidateFinding,
         verdict: VerificationVerdict | None = None,
         file_lines: dict[int, str] | None = None,
-    ) -> bool:
-        """Evaluate if a candidate finding survives the adversarial critic stage."""
+    ) -> int | None:
+        """Run structural, cheapness, window, and verdict checks; return effective confidence or None if rejected."""
         # 1. Automatic drop of NITs
         if candidate.severity == "NIT":
             logger.info(
@@ -70,9 +70,9 @@ class CriticEngine:
                     }
                 },
             )
-            return False
+            return None
 
-        # 2. Cheapness verification: drop expensive verification procedures
+        # 2. Cheapness verification: drop unverified speculative / costly verification claims
         steps_to_check = (
             f"{candidate.falsification_check} {getattr(candidate, 'verify_steps', '')}".strip()
         )
@@ -92,7 +92,7 @@ class CriticEngine:
                     }
                 },
             )
-            return False
+            return None
 
         # 3. Window verification against diff or file lines if window is present
         window = getattr(candidate, "window", None)
@@ -117,7 +117,7 @@ class CriticEngine:
                         }
                     },
                 )
-                return False
+                return None
             # Correct line arithmetic drift if snapped
             if snapped_line != candidate.line_number:
                 candidate.line_number = snapped_line
@@ -140,42 +140,38 @@ class CriticEngine:
                         }
                     },
                 )
-                return False
-            if verdict.confidence_score < self.min_confidence:
-                logger.info(
-                    "🛡️ Critic dropped finding %s: confidence %d < threshold %d",
-                    candidate.id,
-                    verdict.confidence_score,
-                    self.min_confidence,
-                    extra={
-                        "json_fields": {
-                            "event": "finding_falsified",
-                            "category": "critic_drop",
-                            "reason": f"confidence {verdict.confidence_score} < threshold {self.min_confidence}",
-                            "candidate_id": candidate.id,
-                            "file_path": candidate.file_path,
-                            "confidence": verdict.confidence_score,
-                        }
-                    },
-                )
-                return False
-            return True
+                return None
+            return verdict.confidence_score
 
-        # 5. Default confidence check if no separate verdict
-        if candidate.confidence_score < self.min_confidence:
+        return candidate.confidence_score
+
+    def evaluate_candidate(
+        self,
+        candidate: CandidateFinding,
+        verdict: VerificationVerdict | None = None,
+        file_lines: dict[int, str] | None = None,
+    ) -> bool:
+        """Evaluate if a candidate finding survives the high-confidence adversarial critic stage."""
+        effective_conf = self._prepare_verified_candidate(
+            candidate, verdict=verdict, file_lines=file_lines
+        )
+        if effective_conf is None:
+            return False
+
+        if effective_conf < self.min_confidence:
             logger.info(
-                "🛡️ Critic dropped candidate %s: confidence %d < %d",
-                candidate.id,
-                candidate.confidence_score,
+                "🛡️ Critic dropped %s: confidence %d < threshold %d",
+                candidate.id or candidate.file_path,
+                effective_conf,
                 self.min_confidence,
                 extra={
                     "json_fields": {
                         "event": "finding_falsified",
                         "category": "critic_drop",
-                        "reason": f"confidence {candidate.confidence_score} < threshold {self.min_confidence}",
+                        "reason": f"confidence {effective_conf} < threshold {self.min_confidence}",
                         "candidate_id": candidate.id,
                         "file_path": candidate.file_path,
-                        "confidence": candidate.confidence_score,
+                        "confidence": effective_conf,
                     }
                 },
             )
@@ -189,7 +185,7 @@ class CriticEngine:
         verdicts: dict[str, VerificationVerdict] | None = None,
         file_lines_by_path: dict[str, dict[int, str]] | None = None,
     ) -> list[IssueItem]:
-        """Adversarially evaluate all candidates and convert verified survivors to IssueItems."""
+        """Adversarially evaluate all candidates and convert high-confidence survivors to IssueItems."""
         verdicts_map = verdicts or {}
         file_lines_map = file_lines_by_path or {}
         survivors: list[IssueItem] = []
@@ -198,7 +194,6 @@ class CriticEngine:
             verdict = verdicts_map.get(cand.id)
             file_lines = file_lines_map.get(cand.file_path)
             if self.evaluate_candidate(cand, verdict, file_lines=file_lines):
-                # Update description or fix if revised by critic
                 if verdict and verdict.revised_description:
                     cand.description = verdict.revised_description
                 if verdict and verdict.revised_suggested_fix:
@@ -211,6 +206,65 @@ class CriticEngine:
             len(survivors),
         )
         return survivors
+
+    def partition_candidates(
+        self,
+        candidates: list[CandidateFinding],
+        verdicts: dict[str, VerificationVerdict] | None = None,
+        file_lines_by_path: dict[str, dict[int, str]] | None = None,
+        minor_min_confidence: int = 5,
+    ) -> tuple[list[IssueItem], list[IssueItem]]:
+        """Partition verified candidates into critical-tier (>= min_confidence) and minor-tier (5..min-1)."""
+        verdicts_map = verdicts or {}
+        file_lines_map = file_lines_by_path or {}
+        critical_survivors: list[IssueItem] = []
+        minor_survivors: list[IssueItem] = []
+
+        for cand in candidates:
+            verdict = verdicts_map.get(cand.id)
+            file_lines = file_lines_map.get(cand.file_path)
+            effective_conf = self._prepare_verified_candidate(
+                cand, verdict=verdict, file_lines=file_lines
+            )
+            if effective_conf is None:
+                continue
+
+            if effective_conf < minor_min_confidence:
+                logger.info(
+                    "🛡️ Critic dropped candidate %s: confidence %d < minor floor %d",
+                    cand.id or cand.file_path,
+                    effective_conf,
+                    minor_min_confidence,
+                    extra={
+                        "json_fields": {
+                            "event": "finding_falsified",
+                            "category": "critic_drop",
+                            "reason": f"confidence {effective_conf} < minor floor {minor_min_confidence}",
+                            "candidate_id": cand.id,
+                            "file_path": cand.file_path,
+                            "confidence": effective_conf,
+                        }
+                    },
+                )
+                continue
+
+            if verdict and verdict.revised_description:
+                cand.description = verdict.revised_description
+            if verdict and verdict.revised_suggested_fix:
+                cand.suggested_fix = verdict.revised_suggested_fix
+            issue = cand.to_issue_item()
+            if effective_conf >= self.min_confidence:
+                critical_survivors.append(issue)
+            else:
+                logger.info(
+                    "🛡️ Critic demoted candidate %s to minor_suggestions: confidence %d < threshold %d",
+                    cand.id or cand.file_path,
+                    effective_conf,
+                    self.min_confidence,
+                )
+                minor_survivors.append(issue)
+
+        return critical_survivors, minor_survivors
 
     def filter_issues(
         self,

@@ -178,9 +178,10 @@ def test_enforce_verdict_with_loose_schema_drift_json():
       "context_gaps": []
     }"""
     rendered_md, verdict, _inline_comments = _enforce_verdict(loose_json, "APPROVE")
-    assert verdict == "APPROVE"
-    assert "## 🛡️ Code Review: `APPROVE`" in rendered_md
+    assert verdict == "COMMENT"
+    assert "## 🛡️ Code Review: `COMMENT`" in rendered_md
     assert "Circular import risk" in rendered_md
+    assert "Consider adding a unit test" in rendered_md
 
 
 def test_enforce_verdict_with_loose_sync_review_json():
@@ -205,10 +206,11 @@ def test_enforce_verdict_with_loose_sync_review_json():
       "confidence": 5
     }"""
     rendered_md, verdict, _inline_comments = _enforce_verdict(loose_sync_json, "APPROVE")
-    assert verdict == "APPROVE"
-    assert "## ⚡ Code Review Update: `APPROVE`" in rendered_md
+    assert verdict == "COMMENT"
+    assert "## ⚡ Code Review Update: `COMMENT`" in rendered_md
     assert "Asset Path Resolution Mismatch" in rendered_md
     assert "✅ **[RESOLVED]**" in rendered_md
+    assert "Committing tokenizer asset bloats history." in rendered_md
 
 
 def test_calculate_sync_verdict_blocking_new_finding():
