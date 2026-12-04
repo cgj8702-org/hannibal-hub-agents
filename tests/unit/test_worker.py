@@ -1884,6 +1884,25 @@ class TestPubSubLeaseExtender:
         assert call_kwargs["ack_ids"] == [ack_id]
         assert call_kwargs["ack_deadline_seconds"] == 60
 
+    def test_lease_extender_touches_worker_heartbeat_periodically(self):
+        """Long-running work inside _lease_extender keeps calling touch_worker_heartbeat()."""
+        import time
+        from unittest.mock import MagicMock, patch
+
+        from webhook_agent.worker import _lease_extender
+
+        subscriber = MagicMock()
+        with patch("webhook_agent.worker.touch_worker_heartbeat") as mock_touch:
+            with _lease_extender(
+                subscriber=subscriber,
+                subscription_path="projects/test/subscriptions/sub",
+                ack_id="ack-heartbeat",
+                interval_seconds=0.015,
+            ):
+                time.sleep(0.06)
+
+        assert mock_touch.call_count >= 2
+
 
 class TestWorkerReliability:
     """Tests for worker reliability, error handling, transient retries, and dead-letter queue."""
@@ -2627,3 +2646,122 @@ class TestWorkerReliability:
                 )
         assert is_reconciliation_claimed(key_prefetch_err) is False
         clear_reconciliation_cache()
+
+    def test_worker_nacks_pulled_message_on_shutdown(self, monkeypatch):
+        """When shutdown signal arrives before pull returns a message, worker nacks (deadline=0) and exits."""
+        import json
+        import signal
+        from unittest.mock import MagicMock, patch
+
+        from webhook_agent.worker import main as worker_main
+
+        monkeypatch.setenv("ENABLE_REVIEW_RESUME", "0")
+        handlers: dict[int, Any] = {}
+
+        def _capture_signal(signum, handler):
+            handlers[signum] = handler
+            return None
+
+        mock_processor = MagicMock()
+        mock_subscriber = MagicMock()
+        mock_msg = MagicMock()
+        mock_msg.message_id = "msg-shutdown"
+        mock_msg.data = json.dumps({"test": "shutdown"}).encode()
+        received_msg = MagicMock()
+        received_msg.message = mock_msg
+        received_msg.ack_id = "ack-shutdown-1"
+
+        mock_response = MagicMock()
+        mock_response.received_messages = [received_msg]
+
+        def _pull_then_sigterm(*args, **kwargs):
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+            return mock_response
+
+        mock_subscriber.pull.side_effect = _pull_then_sigterm
+
+        with (
+            patch("webhook_agent.worker.setup_cloud_logging"),
+            patch("webhook_agent.worker.signal.signal", side_effect=_capture_signal),
+            patch("webhook_agent.worker.WebhookProcessor", return_value=mock_processor),
+            patch("webhook_agent.worker.pubsub_v1.SubscriberClient", return_value=mock_subscriber),
+            patch("webhook_agent.worker.pubsub_v1.PublisherClient"),
+        ):
+            rc = worker_main()
+
+        assert rc == 0
+        mock_processor.process_event.assert_not_called()
+        mock_subscriber.acknowledge.assert_not_called()
+        mock_subscriber.modify_ack_deadline.assert_called_once_with(
+            request={
+                "subscription": "projects/cgj8702-webhook-agent/subscriptions/webhooks-sub",
+                "ack_ids": ["ack-shutdown-1"],
+                "ack_deadline_seconds": 0,
+            }
+        )
+
+    def test_worker_wakes_retry_sleep_early_and_nacks_on_shutdown(self, monkeypatch):
+        """Shutdown signal during retry backoff wakes sleep early and nacks without acking."""
+        import json
+        import signal
+        import threading
+        import time
+        from unittest.mock import MagicMock, patch
+
+        from webhook_agent.worker import main as worker_main
+
+        monkeypatch.setenv("ENABLE_REVIEW_RESUME", "0")
+        monkeypatch.setattr("webhook_agent.worker._RETRY_DELAYS", (10.0, 20.0))
+        handlers: dict[int, Any] = {}
+
+        def _capture_signal(signum, handler):
+            handlers[signum] = handler
+            return None
+
+        mock_processor = MagicMock()
+
+        def _fail_transient_and_trigger_sigterm(payload):
+            threading.Timer(0.05, lambda: handlers[signal.SIGTERM](signal.SIGTERM, None)).start()
+            raise TimeoutError("transient 503/timeout")
+
+        mock_processor.process_event.side_effect = _fail_transient_and_trigger_sigterm
+
+        mock_subscriber = MagicMock()
+        mock_msg = MagicMock()
+        mock_msg.message_id = "msg-backoff-abort"
+        mock_msg.data = json.dumps({"test": "backoff"}).encode()
+        received_msg = MagicMock()
+        received_msg.message = mock_msg
+        received_msg.ack_id = "ack-backoff-1"
+
+        mock_response = MagicMock()
+        mock_response.received_messages = [received_msg]
+        mock_subscriber.pull.return_value = mock_response
+
+        t0 = time.monotonic()
+        with (
+            patch("webhook_agent.worker.setup_cloud_logging"),
+            patch("webhook_agent.worker.signal.signal", side_effect=_capture_signal),
+            patch("webhook_agent.worker.WebhookProcessor", return_value=mock_processor),
+            patch("webhook_agent.worker.pubsub_v1.SubscriberClient", return_value=mock_subscriber),
+            patch("webhook_agent.worker.pubsub_v1.PublisherClient"),
+        ):
+            rc = worker_main()
+        elapsed = time.monotonic() - t0
+
+        assert rc == 0
+        assert elapsed < 2.0  # Woke up well before the 10s backoff
+        assert mock_processor.process_event.call_count == 1
+        mock_subscriber.acknowledge.assert_not_called()
+        nack_calls = [
+            c.kwargs["request"]
+            for c in mock_subscriber.modify_ack_deadline.call_args_list
+            if c.kwargs["request"]["ack_deadline_seconds"] == 0
+        ]
+        assert nack_calls == [
+            {
+                "subscription": "projects/cgj8702-webhook-agent/subscriptions/webhooks-sub",
+                "ack_ids": ["ack-backoff-1"],
+                "ack_deadline_seconds": 0,
+            }
+        ]
