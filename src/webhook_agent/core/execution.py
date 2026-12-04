@@ -24,7 +24,6 @@ from webhook_agent.models.model_chain import (
     _is_transient_error,
     _select_model_for_event,
 )
-from webhook_agent.models.model_factory import get_adk_model
 from webhook_agent.models.rate_limiter import (
     _resolve_tier,
     extract_rate_limit_details,
@@ -45,6 +44,25 @@ logger = logging.getLogger("webhook_agent.core.execution")
 _MAX_RETRIES = int(
     os.environ.get("PRIMARY_MODEL_MAX_RETRIES") or os.environ.get("GEMMA_MODEL_MAX_RETRIES") or "10"
 )
+
+
+def _is_quota_exceeded_error(
+    error: Exception,
+    rate_details: dict[str, Any] | None = None,
+) -> bool:
+    """Return True if an exception indicates API key or model quota exhaustion."""
+    if rate_details is not None and rate_details.get("quota_type") is not None:
+        return True
+    err_str = str(error).lower()
+    err_type = type(error).__name__.lower()
+    return (
+        "429" in err_str
+        or "resource_exhausted" in err_str
+        or "resourceexhausted" in err_type
+        or "quota" in err_str
+        or "rate limit" in err_str
+        or "ratelimitexceedederror" in err_type
+    )
 
 
 def _visible_text_parts(event: Any) -> list[str]:
@@ -866,13 +884,16 @@ def execute_agent_event(
                 return results
             event_data["resumed_checkpoint"] = resumable
 
-    # Dynamic model routing & tier sync
+    # Dynamic model routing & tier/key sync
     selected_model = _select_model_for_event(event_data)
     current_tier = getattr(agent, "_current_tier", None)
     active_tier = event_data.get("tier") or _resolve_tier()
     tier_changed = current_tier != active_tier
+    active_key = get_active_api_key().strip()
+    current_key = getattr(agent, "_current_api_key", None)
+    key_changed = isinstance(current_key, str) and bool(active_key) and current_key != active_key
 
-    if agent._current_model_name != selected_model or tier_changed:
+    if agent._current_model_name != selected_model or tier_changed or key_changed:
         agent._current_tier = active_tier
         logger.info(
             "🔀 Dynamic Model Router: assigned model %s for event '%s' (tier: %s, trace: %s)",
@@ -881,18 +902,14 @@ def execute_agent_event(
             active_tier,
             trace_id[-4:],
         )
-        if hasattr(agent, "_switch_model"):
+        if agent._current_model_name != selected_model and hasattr(agent, "_switch_model"):
             agent._switch_model(selected_model)
-        else:
-            agent._current_model_name = selected_model
-            new_model_instance = get_adk_model(
-                model_name=selected_model,
-                api_key=get_active_api_key(),
-            )
-            if hasattr(agent, "_code_auditor") and agent._code_auditor is not None:
-                agent._code_auditor.model = new_model_instance
-            if hasattr(agent, "_conversational_agent") and agent._conversational_agent is not None:
-                agent._conversational_agent.model = new_model_instance
+        elif callable(getattr(agent, "rotate_api_key", None)):
+            if agent._current_model_name != selected_model:
+                agent._current_model_name = selected_model
+            agent.rotate_api_key(active_key)
+        elif hasattr(agent, "_switch_model"):
+            agent._switch_model(selected_model)
 
     emitted_texts: list[str] = []
     final_session = None
@@ -1215,13 +1232,26 @@ def execute_agent_event(
                             (len(base_prompt_text) // 4) if base_prompt_text else None
                         )
                         model_before = agent._current_model_name
-                        next_model = agent._advance_model_chain(
-                            error=e, estimated_tokens=est_prompt_tokens
+                        fresh_key = get_active_api_key().strip()
+                        current_key = getattr(agent, "_current_api_key", None)
+                        rotated_key = (
+                            _is_quota_exceeded_error(e, rate_details)
+                            and isinstance(current_key, str)
+                            and bool(fresh_key)
+                            and fresh_key != current_key
+                            and callable(getattr(agent, "rotate_api_key", None))
+                            and bool(agent.rotate_api_key(fresh_key))
                         )
-                        if next_model is None:
-                            results.clear()
-                            emitted_texts.clear()
-                            break
+                        if rotated_key:
+                            next_model: str | None = agent._current_model_name
+                        else:
+                            next_model = agent._advance_model_chain(
+                                error=e, estimated_tokens=est_prompt_tokens
+                            )
+                            if next_model is None:
+                                results.clear()
+                                emitted_texts.clear()
+                                break
                         err_s = str(e).lower()
                         quota_type = rate_details.get("quota_type")
                         is_tpm = (
@@ -1231,7 +1261,8 @@ def execute_agent_event(
                             or "token_count" in err_s
                         )
                         is_instant_failover = (
-                            (next_model != model_before)
+                            rotated_key
+                            or (next_model != model_before)
                             or "503" in err_s
                             or "unavailable" in err_s
                             or "high demand" in err_s
