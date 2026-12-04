@@ -115,10 +115,11 @@ def test_system_instruction_clause_group_2_pruned() -> None:
 
 
 def test_system_instruction_contains_adaptive_investigation_directive() -> None:
-    """SYSTEM_INSTRUCTION must explicitly direct auditor on adaptive investigation and tool usage."""
+    """SYSTEM_INSTRUCTION must mandate multi-turn repository exploration and forbid single-turn shortcuts."""
     assert "Investigation & Tools (Adaptive Exploration)" in SYSTEM_INSTRUCTION
-    assert "Fast-Path Single-Turn" in SYSTEM_INSTRUCTION
-    assert "Proactive Multi-Turn Investigation" in SYSTEM_INSTRUCTION
+    assert "Mandatory Multi-Turn Whole-File Verification" in SYSTEM_INSTRUCTION
+    assert "SINGLE-TURN" not in SYSTEM_INSTRUCTION
+    assert "Fast-Path Single-Turn" not in SYSTEM_INSTRUCTION
     assert "search_files" in SYSTEM_INSTRUCTION
     assert "read_file" in SYSTEM_INSTRUCTION
 
@@ -337,8 +338,8 @@ def test_build_user_message_injects_full_file_context_on_paid_tier(
 
 def test_modular_prompt_blocks_defined() -> None:
     """Modular prompt blocks provide composable audit guidance and untrusted input protection."""
+    from webhook_agent.core import prompts
     from webhook_agent.core.prompts import (
-        SINGLE_TURN_AUDIT_DIRECTIVE,
         THE_FILTER_OBSERVABLE_AT_LINE,
         UNTRUSTED_INPUT_GUARD,
         WHAT_TO_HUNT,
@@ -350,4 +351,4 @@ def test_modular_prompt_blocks_defined() -> None:
     assert "Concurrency & Shared State" in WHAT_TO_HUNT
     assert "THE FILTER: OBSERVABLE AT THE LINE STANDARD" in THE_FILTER_OBSERVABLE_AT_LINE
     assert "Delete Questions" in THE_FILTER_OBSERVABLE_AT_LINE
-    assert "SINGLE-TURN AUDIT DIRECTIVE" in SINGLE_TURN_AUDIT_DIRECTIVE
+    assert not hasattr(prompts, "SINGLE_TURN_AUDIT_DIRECTIVE")

@@ -2037,7 +2037,6 @@ async def test_execute_adk_runner_terminates_loop_when_typed_review_submitted() 
             results=results,
             emitted_texts=emitted_texts,
             is_code_audit=True,
-            single_turn_review=True,
         )
 
         assert calls == 1
@@ -2045,10 +2044,13 @@ async def test_execute_adk_runner_terminates_loop_when_typed_review_submitted() 
 
 
 @pytest.mark.anyio
-async def test_execute_adk_runner_single_turn_directs_review_submission_on_turn_2() -> None:
-    """When single_turn_review=True and turn 1 produces no review tool, turn 2 directs review submission."""
+async def test_execute_adk_runner_enforces_exploration_even_when_single_turn_env_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even when ENABLE_SINGLE_TURN_REVIEW=1 is set, Turn 1 text-only output triggers Mandatory Investigation Gate."""
     from google.genai import types as genai_types
 
+    monkeypatch.setenv("ENABLE_SINGLE_TURN_REVIEW", "1")
     calls = 0
     prompt_history: list[str] = []
 
@@ -2059,20 +2061,21 @@ async def test_execute_adk_runner_single_turn_directs_review_submission_on_turn_
             if new_message.parts:
                 prompt_history.append(new_message.parts[0].text or "")
             if calls == 1:
-                # Turn 1: model just outputs text without calling review tool
                 yield MagicMock(
                     usage_metadata=None,
                     get_function_responses=list,
                     content=MagicMock(parts=[MagicMock(text="Analyzing...", thought=False)]),
                 )
             elif calls == 2:
-                # Turn 2: model responds by submitting review
-                fn_resp = MagicMock()
-                fn_resp.name = "submit_initial_review"
-                fn_resp.response = {"status": "success"}
+                fn_read = MagicMock()
+                fn_read.name = "read_file"
+                fn_read.response = "code"
+                fn_rev = MagicMock()
+                fn_rev.name = "submit_initial_review"
+                fn_rev.response = {"status": "success"}
                 yield MagicMock(
                     usage_metadata=None,
-                    get_function_responses=lambda: [fn_resp],
+                    get_function_responses=lambda: [fn_read, fn_rev],
                     content=None,
                 )
 
@@ -2086,18 +2089,63 @@ async def test_execute_adk_runner_single_turn_directs_review_submission_on_turn_
         user_id="user1",
         session_id="sess1",
         user_message=user_msg,
-        trace_id="tr-test-single-turn-followup",
+        trace_id="tr-test-no-single-turn",
         results=results,
         emitted_texts=emitted_texts,
         is_code_audit=True,
-        single_turn_review=True,
     )
 
     assert calls == 2
-    assert any(
-        "Please finalize and submit your formal code review now" in p for p in prompt_history
-    )
+    assert any("Mandatory Investigation Gate:" in p for p in prompt_history)
     assert any(r.tool == "submit_initial_review" and r.success for r in results)
+
+
+def test_execute_agent_event_suppresses_ungrounded_writeback_when_single_turn_env_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_finalize_results suppresses deterministic review writeback for uninvestigated code audits regardless of env."""
+    monkeypatch.setenv("ENABLE_SINGLE_TURN_REVIEW", "1")
+    mock_agent = MagicMock()
+    mock_agent.dry_run = False
+    mock_agent._current_model_name = "gemini-3.5-flash"
+    mock_agent._derive_session_id.return_value = "session-no-single"
+    mock_agent._build_user_message.return_value = genai_types.Content(
+        parts=[genai_types.Part.from_text(text="Audit PR")]
+    )
+    mock_session = MagicMock()
+    mock_session.state = {"single_turn_review": True}
+    mock_agent._session_service.get_session = AsyncMock(return_value=mock_session)
+    mock_agent._session_service.create_session = AsyncMock()
+    mock_agent._session_service.append_event = AsyncMock()
+    mock_agent._session_service.user_state = {}
+
+    async def fake_execute(**kwargs: Any) -> None:
+        kwargs["emitted_texts"].append('{"executive_summary": "ok", "verdict": "APPROVE"}')
+
+    mock_ws = AsyncMock()
+    mock_ws.__aenter__.return_value = None
+    mock_ws.__aexit__.return_value = None
+
+    event_data = {
+        "canonical": "pull_request.opened",
+        "repository": {"full_name": "owner/repo"},
+        "sender": {"login": "human_dev"},
+        "raw_payload": {
+            "pull_request": {"number": 42, "head": {"sha": "a" * 40}},
+            "pr_diff": "diff --git a/src/app.py b/src/app.py\n+x = 1",
+            "changed_files": ["src/app.py"],
+            "diff_sha": "a" * 40,
+        },
+    }
+
+    with (
+        patch("webhook_agent.core.execution._execute_adk_runner", side_effect=fake_execute),
+        patch("webhook_agent.core.execution.pr_workspace", return_value=mock_ws),
+        patch("webhook_agent.core.execution._submit_deterministic_review") as mock_submit,
+    ):
+        execute_agent_event(mock_agent, event_data, MagicMock(), "trace-no-single")
+
+    mock_submit.assert_not_called()
 
 
 def test_execute_agent_event_skips_pr_workspace_on_pure_issue() -> None:
