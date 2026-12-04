@@ -103,6 +103,15 @@ def _has_meaningful_writeback(results: list[ActionResult] | None) -> bool:
     return False
 
 
+def _release_audit_claim(audit_cache_key: str | None) -> None:
+    """Release an in-flight audit deduplication claim if one was acquired."""
+    if not audit_cache_key:
+        return
+    from webhook_agent.state.reconciliation import release_reconciliation_claim
+
+    release_reconciliation_claim(audit_cache_key)
+
+
 logger = logging.getLogger("webhook_agent.processor")
 core_logger = logging.getLogger("webhook_agent.core")
 
@@ -574,7 +583,22 @@ class WebhookProcessor:
         event_key: str,
         delivery_id: str,
     ) -> None:
-        """Execute Tier 2 bounded LLM delegation."""
+        """Execute Tier 2 bounded LLM delegation, releasing any Tier 1 claim unless kept."""
+        audit_cache_key: str | None = payload.pop("_claimed_audit_cache_key", None)
+        keep_claim = False
+        try:
+            keep_claim = self._execute_tier_2_llm(payload, event_key, delivery_id)
+        finally:
+            if audit_cache_key and not keep_claim:
+                _release_audit_claim(audit_cache_key)
+
+    def _execute_tier_2_llm(
+        self,
+        payload: dict[str, Any],
+        event_key: str,
+        delivery_id: str,
+    ) -> bool:
+        """Run Tier 2 prefetch and agent execution; return True to keep any Tier 1 claim."""
         gh = self.gh
         agent = self._get_agent_core()
         raw_repo = payload.get("repository")
@@ -583,7 +607,7 @@ class WebhookProcessor:
         raw_repo_name = raw_repo.get("full_name") if isinstance(raw_repo, dict) else None
         if not raw_repo_name or not isinstance(raw_repo_name, str):
             logger.warning("No repository found in event payload for Tier 2 dispatch")
-            return
+            return False
         repo_name: str = raw_repo_name
         ctx = _extract_log_context(payload)
         dry_run = (os.environ.get("DRY_RUN", "0") in ("1", "true", "True")) or self.dry_run
@@ -614,7 +638,7 @@ class WebhookProcessor:
                 repo_name,
                 delivery_id,
             )
-            return
+            return False
         head_sha = (pr_data.get("head") or {}).get("sha", "") if isinstance(pr_data, dict) else ""
         base_sha = (pr_data.get("base") or {}).get("sha", "") if isinstance(pr_data, dict) else ""
 
@@ -691,26 +715,7 @@ class WebhookProcessor:
                         repo_name,
                         pr_number,
                     )
-                    return
-
-        # In-Flight Audit Deduplication claim key for release on failure
-        audit_cache_key: str | None = None
-        if is_pr_event and pr_number is not None and head_sha:
-            if (
-                canonical
-                in (
-                    "pull_request.opened",
-                    "pull_request.synchronize",
-                    "pull_request.ready_for_review",
-                    "pull_request.reopened",
-                )
-                and head_sha
-            ):
-                from webhook_agent.state.reconciliation import (
-                    build_reconciliation_cache_key,
-                )
-
-                audit_cache_key = build_reconciliation_cache_key(repo_name, pr_number, head_sha)
+                    return False
 
         # Guarded Eyes Reaction: only react once closed/merged PR and deduplication guardrails pass
         eyes_reaction = None
@@ -720,35 +725,27 @@ class WebhookProcessor:
         try:
             results = agent.run(payload, repo_name, gh_client=gh)
         except Exception:
-            if audit_cache_key:
-                from webhook_agent.state.reconciliation import (
-                    release_reconciliation_claim,
-                )
-
-                release_reconciliation_claim(audit_cache_key)
             if not dry_run and eyes_reaction is not None:
                 _remove_eyes_reaction(gh, repo_name, payload, reaction=eyes_reaction)
             raise
 
-        if not dry_run and eyes_reaction is not None and not _has_meaningful_writeback(results):
+        has_meaningful_writeback = _has_meaningful_writeback(results)
+        if not dry_run and eyes_reaction is not None and not has_meaningful_writeback:
             logger.info(
                 "👀 No external action taken for %s; removing eyes reaction",
                 payload.get("canonical", ""),
             )
             _remove_eyes_reaction(gh, repo_name, payload, reaction=eyes_reaction)
 
-        # If the run failed (e.g. model unavailable, retries exhausted, agent crash),
-        # release the claim and evict from processed deliveries so resume sweeps can retry.
-        has_failure = bool(results and any(not getattr(r, "success", True) for r in results))
-        if has_failure:
-            if audit_cache_key:
-                from webhook_agent.state.reconciliation import (
-                    release_reconciliation_claim,
-                )
-
-                release_reconciliation_claim(audit_cache_key)
-            if delivery_id != "unknown":
-                self._processed_deliveries.pop(delivery_id, None)
+        # Only release the claim and pop delivery_id when no meaningful writeback succeeded
+        # AND the run failed; recoverable read/tool errors before a successful writeback keep the claim.
+        has_failure = bool(
+            results
+            and not has_meaningful_writeback
+            and any(not getattr(r, "success", True) for r in results)
+        )
+        if has_failure and delivery_id != "unknown":
+            self._processed_deliveries.pop(delivery_id, None)
         if results:
             tool_summary: dict[str, int] = {}
             for r in results:
@@ -838,6 +835,7 @@ class WebhookProcessor:
                     }
                 },
             )
+        return not has_failure
 
     def _dispatch_event(
         self,

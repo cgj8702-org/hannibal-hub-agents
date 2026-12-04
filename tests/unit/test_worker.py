@@ -2407,3 +2407,223 @@ class TestWorkerReliability:
         assert seen_clients[0] == (old_gh, old_gh)
         assert seen_clients[1] == (fresh_gh, fresh_gh)
         assert original_payload["gh_client"] is old_gh
+
+    def test_process_event_preserves_claim_after_recoverable_read_error_and_writeback(
+        self, monkeypatch
+    ):
+        """A recoverable tool error followed by a real writeback must NOT release claim or delivery_id."""
+        from unittest.mock import MagicMock, patch
+
+        from webhook_agent.state.reconciliation import (
+            build_reconciliation_cache_key,
+            clear_reconciliation_cache,
+            is_reconciliation_claimed,
+        )
+        from webhook_agent.webhook_types import ActionResult
+
+        monkeypatch.setenv("ENABLE_AUTOMATIC_PR_REVIEWS", "1")
+        monkeypatch.setenv("REVIEW_WAIT_FOR_CI", "0")
+        clear_reconciliation_cache()
+
+        processor = WebhookProcessor()
+        mock_gh = MagicMock()
+        mock_pr = MagicMock()
+        mock_pr.state = "open"
+        mock_pr.merged = False
+        mock_pr.head.sha = "sha_recovered_1"
+        mock_gh.get_repo.return_value.get_pull.return_value = mock_pr
+        processor._gh = mock_gh
+        processor._agent_core = MagicMock()
+        processor._agent_core.run.return_value = [
+            ActionResult(tool="read_file", success=False, detail="File not found"),
+            ActionResult(
+                tool="review",
+                success=True,
+                detail="tool executed: Formal review submitted",
+                action_result="Formal review submitted",
+            ),
+        ]
+
+        payload = {
+            "canonical": "pull_request.opened",
+            "delivery_id": "del-recoverable-read-1",
+            "event_name": "pull_request",
+            "action": "opened",
+            "sender": {"login": "developer"},
+            "repository": {"full_name": "owner/repo"},
+            "raw_payload": {
+                "pull_request": {
+                    "number": 316,
+                    "state": "open",
+                    "head": {"sha": "sha_recovered_1"},
+                }
+            },
+        }
+        cache_key = build_reconciliation_cache_key("owner/repo", 316, "sha_recovered_1")
+
+        with (
+            patch(
+                "webhook_agent.events.tier1_router.last_bot_review_sha", return_value=(False, "")
+            ),
+            patch(
+                "webhook_agent.events.tier1_router.evaluate_dependency_fast_path",
+                return_value=False,
+            ),
+            patch("webhook_agent.processor._prefetch_pr_diff"),
+            patch("webhook_agent.processor._prefetch_inline_comment_context"),
+            patch("webhook_agent.processor._prefetch_previous_bot_reviews"),
+            patch("webhook_agent.processor._add_eyes_reaction", return_value=None),
+            patch(
+                "webhook_agent.processor.review_checkpoint_manager.get_resumable", return_value=None
+            ),
+        ):
+            processor.process_event(payload)
+
+        assert is_reconciliation_claimed(cache_key) is True
+        assert "del-recoverable-read-1" in processor._processed_deliveries
+        clear_reconciliation_cache()
+
+    def test_process_event_releases_claim_when_pr_closed_during_prefetch(self, monkeypatch):
+        """Early return when prefetch discovers PR was closed/merged must release Tier 1's claim."""
+        from unittest.mock import MagicMock, patch
+
+        from webhook_agent.state.reconciliation import (
+            build_reconciliation_cache_key,
+            clear_reconciliation_cache,
+            is_reconciliation_claimed,
+        )
+
+        monkeypatch.setenv("ENABLE_AUTOMATIC_PR_REVIEWS", "1")
+        monkeypatch.setenv("REVIEW_WAIT_FOR_CI", "0")
+        monkeypatch.setenv("DRY_RUN", "0")
+        clear_reconciliation_cache()
+
+        processor = WebhookProcessor()
+        mock_gh = MagicMock()
+        mock_pr = MagicMock()
+        mock_pr.state = "open"
+        mock_pr.merged = False
+        mock_pr.head.sha = "sha_closed_prefetch"
+        mock_gh.get_repo.return_value.get_pull.return_value = mock_pr
+        processor._gh = mock_gh
+        processor._agent_core = MagicMock()
+
+        def _mark_closed_during_prefetch(gh, repo, ev):
+            ev["raw_payload"]["pull_request"]["state"] = "closed"
+
+        payload = {
+            "canonical": "pull_request.opened",
+            "delivery_id": "del-closed-prefetch-1",
+            "event_name": "pull_request",
+            "action": "opened",
+            "sender": {"login": "developer"},
+            "repository": {"full_name": "owner/repo"},
+            "raw_payload": {
+                "pull_request": {
+                    "number": 317,
+                    "state": "open",
+                    "head": {"sha": "sha_closed_prefetch"},
+                }
+            },
+        }
+        cache_key = build_reconciliation_cache_key("owner/repo", 317, "sha_closed_prefetch")
+
+        with (
+            patch(
+                "webhook_agent.events.tier1_router.last_bot_review_sha", return_value=(False, "")
+            ),
+            patch(
+                "webhook_agent.events.tier1_router.evaluate_dependency_fast_path",
+                return_value=False,
+            ),
+            patch(
+                "webhook_agent.processor._prefetch_pr_diff",
+                side_effect=_mark_closed_during_prefetch,
+            ),
+            patch("webhook_agent.processor._prefetch_inline_comment_context"),
+            patch("webhook_agent.processor._prefetch_previous_bot_reviews"),
+            patch(
+                "webhook_agent.processor.review_checkpoint_manager.get_resumable", return_value=None
+            ),
+        ):
+            processor.process_event(payload)
+
+        processor._agent_core.run.assert_not_called()
+        assert is_reconciliation_claimed(cache_key) is False
+        clear_reconciliation_cache()
+
+    def test_dispatch_tier_2_llm_releases_claimed_key_on_early_returns_and_errors(
+        self, monkeypatch
+    ):
+        """Early returns (missing repo/PR) and prefetch exceptions release Tier 1's claim key."""
+        from unittest.mock import MagicMock, patch
+
+        from webhook_agent.state.reconciliation import (
+            clear_reconciliation_cache,
+            is_reconciliation_claimed,
+            try_claim_reconciliation,
+        )
+
+        monkeypatch.setenv("DRY_RUN", "0")
+        clear_reconciliation_cache()
+
+        processor = WebhookProcessor()
+        processor._gh = MagicMock()
+        processor._agent_core = MagicMock()
+
+        # 1. Missing repository early return
+        key_no_repo = "owner/repo#318#sha1"
+        assert try_claim_reconciliation(key_no_repo) is True
+        processor._dispatch_tier_2_llm(
+            {"_claimed_audit_cache_key": key_no_repo, "raw_payload": {}},
+            "pull_request.opened",
+            "del-no-repo",
+        )
+        assert is_reconciliation_claimed(key_no_repo) is False
+
+        # 2. Missing PR number early return
+        key_no_pr = "owner/repo#319#sha2"
+        assert try_claim_reconciliation(key_no_pr) is True
+        processor._dispatch_tier_2_llm(
+            {
+                "_claimed_audit_cache_key": key_no_pr,
+                "repository": {"full_name": "owner/repo"},
+                "raw_payload": {},
+            },
+            "pull_request.opened",
+            "del-no-pr",
+        )
+        assert is_reconciliation_claimed(key_no_pr) is False
+
+        # 3. Exception raised during prefetch before agent.run
+        key_prefetch_err = "owner/repo#320#sha3"
+        assert try_claim_reconciliation(key_prefetch_err) is True
+        with (
+            patch(
+                "webhook_agent.processor._prefetch_pr_diff",
+                side_effect=RuntimeError("prefetch error"),
+            ),
+            patch(
+                "webhook_agent.processor.review_checkpoint_manager.get_resumable",
+                return_value=None,
+            ),
+        ):
+            with pytest.raises(RuntimeError, match="prefetch error"):
+                processor._dispatch_tier_2_llm(
+                    {
+                        "_claimed_audit_cache_key": key_prefetch_err,
+                        "repository": {"full_name": "owner/repo"},
+                        "canonical": "pull_request.opened",
+                        "raw_payload": {
+                            "pull_request": {
+                                "number": 320,
+                                "state": "open",
+                                "head": {"sha": "sha3"},
+                            }
+                        },
+                    },
+                    "pull_request.opened",
+                    "del-prefetch-err",
+                )
+        assert is_reconciliation_claimed(key_prefetch_err) is False
+        clear_reconciliation_cache()
