@@ -146,14 +146,13 @@ async def _execute_adk_runner(
     emitted_texts: list[str],
     *,
     is_code_audit: bool = False,
-    max_investigation_turns: int = 2,
-    single_turn_review: bool | None = None,
+    max_investigation_turns: int = 3,
 ) -> None:
     """Execute the ADK runner asynchronously and collect tool results and emitted text.
 
     For code PR audits (is_code_audit=True), enforces multi-turn repository investigation:
     if the model terminates Turn 1 without executing investigative tools (read_file, search_files, list_dir),
-    it prompts for mandatory codebase exploration before accepting the final review.
+    or fails review validation, it prompts for mandatory exploration/fixup before accepting the final review.
     """
     max_llm_calls = int(
         os.environ.get("MAX_AUDITOR_LLM_CALLS") or os.environ.get("ADK_MAX_LLM_CALLS") or "15"
@@ -234,11 +233,6 @@ async def _execute_adk_runner(
             last_review_failed = bool(
                 results and results[-1].tool in review_submission_tools and not results[-1].success
             )
-            is_single_turn = (
-                single_turn_review
-                if single_turn_review is not None
-                else (os.environ.get("ENABLE_SINGLE_TURN_REVIEW", "0") == "1")
-            )
 
             if has_submitted_review:
                 logger.info(
@@ -277,25 +271,6 @@ async def _execute_adk_runner(
                                     f"{err_detail}\n\n"
                                     "Your previous review tool call failed validation. You must fix these schema/grounding "
                                     "errors and call your review tool again with the corrected payload."
-                                )
-                            )
-                        ],
-                    )
-                elif is_single_turn:
-                    logger.info(
-                        "⚡ [Single-Turn Review] Model did not submit review in Turn 1 (trace: %s). Directing review submission in turn %d/%d...",
-                        trace_id[-4:],
-                        turn,
-                        max_investigation_turns,
-                    )
-                    followup_directive = genai_types.Content(
-                        role="user",
-                        parts=[
-                            genai_types.Part.from_text(
-                                text=(
-                                    "Please finalize and submit your formal code review now by calling "
-                                    "`submit_initial_review` (for opened PRs), `submit_sync_review` (for sync PRs), "
-                                    "or `review` with your complete structured verdict."
                                 )
                             )
                         ],
@@ -967,7 +942,6 @@ def execute_agent_event(
     # Initialize deterministic_state with populated event_data values
     deterministic_state = {
         "is_code_audit": is_code_audit,
-        "single_turn_review": os.environ.get("ENABLE_SINGLE_TURN_REVIEW", "0") == "1",
         "model_name": agent._current_model_name,
         "active_model": agent._current_model_name,
         "repo_full_name": repo_full_name,
@@ -1391,12 +1365,7 @@ def execute_agent_event(
         if (
             policy.mode == Mode.FORMAL_AUDIT or is_comment_reconciliation
         ) and not has_review_action:
-            single_turn_enabled = os.environ.get("ENABLE_SINGLE_TURN_REVIEW", "0") == "1" and (
-                final_session.state.get("single_turn_review", True)
-                if final_session and hasattr(final_session, "state")
-                else True
-            )
-            if is_code_audit and not has_investigated and not single_turn_enabled:
+            if is_code_audit and not has_investigated:
                 logger.warning(
                     "⚠️ [Investigation Gate] Code audit completed without any investigative tool calls (%s); suppressing ungrounded review writeback.",
                     trace_id[-4:],
