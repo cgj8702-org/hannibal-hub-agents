@@ -760,9 +760,9 @@ def test_agent_plugins_iteration_and_guardrail_budget() -> None:
     from webhook_agent.core.agent_definition import WebhookAgent
 
     agent = WebhookAgent(dry_run=True)
-    assert agent._iteration_budget_plugin.max_turns == 10
-    assert agent._iteration_budget_plugin.max_tool_calls == 25
-    assert agent._guardrails_plugin.no_progress_window == 4
+    assert agent._app.plugins[0].max_turns == 10
+    assert agent._app.plugins[0].max_tool_calls == 25
+    assert agent._app.plugins[1].no_progress_window == 4
 
 
 def test_second_sender_on_same_pr_shares_session_history() -> None:
@@ -2758,7 +2758,7 @@ def test_switch_model_rebuilds_workflow_and_app_nodes(monkeypatch: pytest.Monkey
         agent = WebhookAgent()
         initial_plugins = list(agent._app.plugins)
         initial_session_service = agent._session_service
-        assert agent._agent.graph.nodes[1].model.model == "gemini-3.1-flash-lite"
+        assert agent._agent.model.model == "gemini-3.1-flash-lite"
 
         # Seed a live session before switching models to prove Workflow/App/Runner
         # rebuilds preserve long-running session state without disruption.
@@ -2775,13 +2775,13 @@ def test_switch_model_rebuilds_workflow_and_app_nodes(monkeypatch: pytest.Monkey
 
         assert agent._current_model_name == "gemini-3.5-flash-lite"
         assert agent._code_auditor.model.model == "gemini-3.5-flash-lite"
-        assert agent._agent.graph.nodes[1].model.model == "gemini-3.5-flash-lite"
+        assert agent._agent.model.model == "gemini-3.5-flash-lite"
         assert agent._app.root_agent is agent._agent
-        assert agent._app.root_agent.graph.nodes[1].model.model == "gemini-3.5-flash-lite"
+        assert agent._app.root_agent.model.model == "gemini-3.5-flash-lite"
         assert agent._app.context_cache_config is not None
         assert len(agent._app.plugins) == len(initial_plugins)
-        assert agent._conversational_workflow.graph.nodes[1].model.model == "gemini-3.5-flash-lite"
-        assert agent._conversational_app.root_agent is agent._conversational_workflow
+        assert agent._conversational_agent.model.model == "gemini-3.5-flash-lite"
+        assert agent._conversational_app.root_agent is agent._conversational_agent
 
         # Verify session service identity and in-flight session state survive the rebuild intact
         assert agent._session_service is initial_session_service
@@ -2798,7 +2798,7 @@ def test_switch_model_rebuilds_workflow_and_app_nodes(monkeypatch: pytest.Monkey
 
         # Switching to a non-Gemini-3+ model must also disable context_cache_config
         agent._switch_model("gemma-4-31b-it")
-        assert agent._agent.graph.nodes[1].model.model == "gemma-4-31b-it"
+        assert agent._agent.model.model == "gemma-4-31b-it"
         assert agent._app.context_cache_config is None
         assert agent._conversational_app.context_cache_config is None
 
@@ -3163,8 +3163,8 @@ def test_rotate_api_key_rebuilds_workflow_app_and_runner(monkeypatch: pytest.Mon
         agent = WebhookAgent()
         initial_runner = agent._runner
         initial_conv_runner = agent._conversational_runner
-        initial_workflow = agent._agent
-        initial_model_instance = agent._runner.app.root_agent.graph.nodes[1].model
+        initial_app = agent._app
+        initial_model_instance = agent._runner.app.root_agent.model
         initial_session_service = agent._session_service
 
         asyncio.run(
@@ -3187,13 +3187,16 @@ def test_rotate_api_key_rebuilds_workflow_app_and_runner(monkeypatch: pytest.Mon
         assert get_model_calls[-1]["api_key"] == "key-rotated"
         assert agent._runner is not initial_runner
         assert agent._conversational_runner is not initial_conv_runner
-        assert agent._agent is not initial_workflow
+        assert agent._app is not initial_app
         assert agent._code_auditor.model is not initial_model_instance
         assert agent._runner.app.root_agent is agent._agent
-        assert agent._runner.app.root_agent.graph.nodes[1].model is agent._code_auditor.model
+        assert agent._runner.app.root_agent.model is agent._code_auditor.model
         assert (
-            agent._conversational_runner.app.root_agent.graph.nodes[1].model
-            is agent._conversational_agent.model
+            agent._conversational_runner.app.root_agent.model is agent._conversational_agent.model
+        )
+        assert all(
+            p1 is not p2
+            for p1, p2 in zip(agent._app.plugins, agent._conversational_app.plugins, strict=True)
         )
 
         # Verify session service identity and existing session state are preserved.
@@ -3242,7 +3245,7 @@ def test_advance_model_chain_rotates_key_before_marking_depleted(
 
         assert next_model == "gemini-3.5-flash-lite"
         assert agent._current_api_key == "key-tier-2"
-        assert agent._runner.app.root_agent.graph.nodes[1].model is agent._code_auditor.model
+        assert agent._runner.app.root_agent.model is agent._code_auditor.model
         mock_mark_depleted.assert_not_called()
 
         # When no fresh key remains and quota hits again, mark depleted and cascade.
