@@ -112,9 +112,10 @@ class ReviewCheckpointManager:
         ]
         for key in expired_keys:
             del self._local_cache[key]
-        while len(self._local_cache) > self._max_local_cache:
-            oldest_key = next(iter(self._local_cache))
-            del self._local_cache[oldest_key]
+        overflow = len(self._local_cache) - self._max_local_cache
+        if overflow > 0:
+            for key in list(self._local_cache.keys())[:overflow]:
+                del self._local_cache[key]
 
     def _upsert_local_cache_locked(self, doc_id: str, entry: dict[str, Any], now_ts: float) -> None:
         """Insert/refresh a cache entry (LRU order) and prune expired/excess entries."""
