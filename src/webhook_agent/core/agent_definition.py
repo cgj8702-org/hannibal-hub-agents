@@ -14,7 +14,6 @@ from google.adk.agents.context_cache_config import ContextCacheConfig
 from google.adk.apps import App
 from google.adk.planners import BuiltInPlanner
 from google.adk.runners import Runner
-from google.adk.workflow import START, Workflow
 from google.genai import types as genai_types
 
 from webhook_agent.core.callbacks import (
@@ -120,6 +119,17 @@ def count_tokens_exact(contents: str | list[Any], model_name: str | None = None)
         return None
 
 
+def _build_app_plugins() -> list[Any]:
+    """Create a fresh set of ADK plugins so each App owns independent mutable state."""
+    return [
+        IterationBudgetPlugin(max_turns=10, max_tool_calls=25),
+        GuardrailsPlugin(failure_threshold=3, no_progress_window=4),
+        WebhookHistoryPruningPlugin(max_events=12),
+        ToolOutputPruningPlugin(),
+        PromptSanitizerPlugin(),
+    ]
+
+
 class WebhookAgent:
     """ADK-powered agent for processing GitHub webhook events.
 
@@ -155,9 +165,7 @@ class WebhookAgent:
             model_name=self._current_model_name,
             api_key=self._current_api_key,
         )
-        self._sanitizer_plugin = PromptSanitizerPlugin()
 
-        # Streamlined workflow: START -> code_auditor
         # Single-pass high-velocity auditor eliminating redundant sub-agent hops.
         auditor_tc = build_thinking_config(self._current_model_name, conversational=False)
         conv_tc = build_thinking_config(self._current_model_name, conversational=True)
@@ -186,12 +194,7 @@ class WebhookAgent:
             ],
         )
 
-        self._agent = Workflow(
-            name="webhook_agent",
-            edges=[
-                (START, self._code_auditor),
-            ],
-        )
+        self._agent = self._code_auditor
 
         self._conversational_agent = LlmAgent(
             name="conversational_agent",
@@ -216,18 +219,6 @@ class WebhookAgent:
             ],
         )
 
-        self._conversational_workflow = Workflow(
-            name="conversational_workflow",
-            edges=[
-                (START, self._conversational_agent),
-            ],
-        )
-
-        self._iteration_budget_plugin = IterationBudgetPlugin(max_turns=10, max_tool_calls=25)
-        self._guardrails_plugin = GuardrailsPlugin(failure_threshold=3, no_progress_window=4)
-        self._history_pruning_plugin = WebhookHistoryPruningPlugin(max_events=12)
-        self._tool_pruning_plugin = ToolOutputPruningPlugin()
-
         # Context Caching: strictly only for Gemini 3+ models (min 4096 tokens).
         # Gemma models (e.g. gemma-4-31b-it) do NOT support context caching.
         context_cache_config = (
@@ -244,26 +235,14 @@ class WebhookAgent:
             name=self._app_name,
             root_agent=self._agent,
             context_cache_config=context_cache_config,
-            plugins=[
-                self._iteration_budget_plugin,
-                self._guardrails_plugin,
-                self._history_pruning_plugin,
-                self._tool_pruning_plugin,
-                self._sanitizer_plugin,
-            ],
+            plugins=_build_app_plugins(),
         )
 
         self._conversational_app = App(
             name=f"{self._app_name}_conversational",
-            root_agent=self._conversational_workflow,
+            root_agent=self._conversational_agent,
             context_cache_config=context_cache_config,
-            plugins=[
-                self._iteration_budget_plugin,
-                self._guardrails_plugin,
-                self._history_pruning_plugin,
-                self._tool_pruning_plugin,
-                self._sanitizer_plugin,
-            ],
+            plugins=_build_app_plugins(),
         )
 
         # Create the runners
@@ -390,20 +369,10 @@ class WebhookAgent:
             else None
         )
 
-        # ADK 2.0+ Workflow clones its node agents into wf.graph.nodes at construction
-        # time, so mutating self._code_auditor.model alone leaves the compiled Workflow
-        # graph pinned to the initial model/client. Rebuild Workflow + App + Runner so
-        # model routing, key rotation, and 429/503 failover take effect on live executions.
-        # Session state is owned by self._session_service (preserved across rebuilds),
-        # so rebuilding the stateless Workflow/App/Runner graph between turns or retries
-        # never drops or disrupts ongoing session history.
+        # Rebuild App + Runner so model routing, key rotation, and context caching
+        # take effect on live executions while preserving self._session_service.
         if hasattr(self, "_code_auditor") and self._code_auditor is not None:
-            self._agent = Workflow(
-                name="webhook_agent",
-                edges=[
-                    (START, self._code_auditor),
-                ],
-            )
+            self._agent = self._code_auditor
             if hasattr(self, "_app") and self._app is not None:
                 plugins = list(getattr(self._app, "plugins", None) or [])
                 app_name = getattr(self._app, "name", getattr(self, "_app_name", "webhook_agent"))
@@ -415,12 +384,6 @@ class WebhookAgent:
                 )
 
         if hasattr(self, "_conversational_agent") and self._conversational_agent is not None:
-            self._conversational_workflow = Workflow(
-                name="conversational_workflow",
-                edges=[
-                    (START, self._conversational_agent),
-                ],
-            )
             if hasattr(self, "_conversational_app") and self._conversational_app is not None:
                 conv_plugins = list(getattr(self._conversational_app, "plugins", None) or [])
                 conv_app_name = getattr(
@@ -430,7 +393,7 @@ class WebhookAgent:
                 )
                 self._conversational_app = App(
                     name=conv_app_name,
-                    root_agent=self._conversational_workflow,
+                    root_agent=self._conversational_agent,
                     context_cache_config=cache_cfg,
                     plugins=conv_plugins,
                 )
