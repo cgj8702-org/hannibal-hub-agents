@@ -2110,7 +2110,8 @@ class TestWorkerReliability:
             }
         )
 
-    def test_worker_transient_error_exhausted_goes_to_dlq(self, monkeypatch):
+    def test_worker_transient_error_exhausted_nacks_instead_of_dlq(self, monkeypatch):
+        """Exhausted transient errors must nack back to Pub/Sub instead of dead-lettering."""
         import json
         from unittest.mock import MagicMock, patch
 
@@ -2136,9 +2137,6 @@ class TestWorkerReliability:
         mock_subscriber.pull.side_effect = [mock_response, KeyboardInterrupt()]
 
         mock_publisher = MagicMock()
-        future = MagicMock()
-        future.result.return_value = "dlq-msg-id"
-        mock_publisher.publish.return_value = future
 
         with (
             patch("webhook_agent.worker.WebhookProcessor", return_value=mock_processor),
@@ -2149,8 +2147,20 @@ class TestWorkerReliability:
                 worker_main()
 
         assert mock_processor.process_event.call_count == 3
-        mock_publisher.publish.assert_called_once_with("projects/test/topics/dlq", mock_msg.data)
-        mock_subscriber.acknowledge.assert_called_once()
+        mock_publisher.publish.assert_not_called()
+        mock_subscriber.acknowledge.assert_not_called()
+        nack_calls = [
+            c.kwargs["request"]
+            for c in mock_subscriber.modify_ack_deadline.call_args_list
+            if c.kwargs["request"]["ack_deadline_seconds"] == 0
+        ]
+        assert nack_calls == [
+            {
+                "subscription": "projects/cgj8702-webhook-agent/subscriptions/webhooks-sub",
+                "ack_ids": ["ack-1234"],
+                "ack_deadline_seconds": 0,
+            }
+        ]
 
     def test_worker_non_transient_error_goes_to_dlq_without_retry(self, monkeypatch):
         import json
@@ -2765,3 +2775,50 @@ class TestWorkerReliability:
                 "ack_deadline_seconds": 0,
             }
         ]
+
+    def test_worker_resume_sweep_isolates_failing_checkpoint(self, monkeypatch):
+        """A single failing checkpoint in the resume sweep must not abort remaining checkpoints."""
+        from unittest.mock import MagicMock, patch
+
+        from webhook_agent.worker import main as worker_main
+
+        monkeypatch.setenv("ENABLE_REVIEW_RESUME", "1")
+        monkeypatch.setenv("REVIEW_RESUME_INTERVAL_SECONDS", "0")
+
+        cp_bad = {
+            "status": "rate_limited",
+            "repo": "owner/repo",
+            "pr_number": 71,
+            "head_sha": "sha_bad_71",
+            "canonical": "pull_request.opened",
+        }
+        cp_good = {
+            "status": "rate_limited",
+            "repo": "owner/repo",
+            "pr_number": 72,
+            "head_sha": "sha_good_72",
+            "canonical": "pull_request.opened",
+        }
+
+        mock_processor = MagicMock()
+        mock_processor.process_event.side_effect = [RuntimeError("bad checkpoint"), None]
+
+        mock_subscriber = MagicMock()
+        mock_subscriber.pull.side_effect = KeyboardInterrupt()
+
+        with (
+            patch("webhook_agent.worker.setup_cloud_logging"),
+            patch("webhook_agent.worker.WebhookProcessor", return_value=mock_processor),
+            patch("webhook_agent.worker.pubsub_v1.SubscriberClient", return_value=mock_subscriber),
+            patch("webhook_agent.worker.pubsub_v1.PublisherClient"),
+            patch(
+                "webhook_agent.state.review_checkpoint.review_checkpoint_manager.list_resumable",
+                return_value=[cp_bad, cp_good],
+            ),
+        ):
+            with contextlib.suppress(KeyboardInterrupt):
+                worker_main()
+
+        assert mock_processor.process_event.call_count == 2
+        second_payload = mock_processor.process_event.call_args_list[1][0][0]
+        assert second_payload["raw_payload"]["pull_request"]["number"] == 72

@@ -337,8 +337,16 @@ def main() -> int:
                 if resumables:
                     logger.info("🔁 Found %d resumable review checkpoint(s)", len(resumables))
                     for checkpoint in resumables:
-                        resume_payload = build_resume_payload(checkpoint)
-                        processor.process_event(resume_payload)
+                        try:
+                            resume_payload = build_resume_payload(checkpoint)
+                            processor.process_event(resume_payload)
+                        except Exception as cp_err:
+                            cp_id = (
+                                checkpoint.get("doc_id") or checkpoint.get("pr_number")
+                                if isinstance(checkpoint, dict)
+                                else repr(checkpoint)
+                            )
+                            logger.warning("Review resume checkpoint %r failed: %s", cp_id, cp_err)
             except Exception as resume_err:
                 logger.warning("Review resume sweep error: %s", resume_err)
 
@@ -420,7 +428,21 @@ def main() -> int:
 
             subscriber.acknowledge(request={"subscription": subscription_path, "ack_ids": [ack_id]})
             logger.debug("✅ Acked message: %s", str(message.message_id)[-4:])
-        except Exception:
+        except Exception as exc:
+            if _is_transient(exc):
+                logger.warning(
+                    "⚠️ Transient retries exhausted for message %s (%s); "
+                    "nacking for Pub/Sub redelivery instead of dead-lettering.",
+                    str(message.message_id)[-4:],
+                    exc,
+                )
+                _nack_messages(
+                    subscriber,
+                    subscription_path,
+                    [ack_id],
+                    "transient retries exhausted",
+                )
+                continue
             logger.exception(
                 "💥 Processing failed for message %s",
                 str(message.message_id)[-4:],
