@@ -11,7 +11,7 @@ Usage:
   export GITHUB_INSTALLATION_ID=67890
   export GITHUB_PRIVATE_KEY_PATH=/path/to/private-key.pem
 
-  python src/webhook_agent/worker.py
+  python -m webhook_agent.worker
 """
 
 from __future__ import annotations
@@ -465,7 +465,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    from webhook_agent.core.logging_helpers import UniversalJsonFormatter
+    from webhook_agent.telemetry.logging import UniversalJsonFormatter
 
     log_level_name = os.environ.get("LOG_LEVEL", "INFO").upper()
     handler = logging.StreamHandler()
