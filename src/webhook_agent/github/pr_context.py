@@ -166,6 +166,9 @@ def _prefetch_pr_diff(gh: Github, repo_name: str, payload: dict[str, Any]) -> No
             raw_diff = "\n".join(diff_lines)
             filtered = filter_review_diff(raw_diff)
             raw["pr_diff"] = filtered.filtered_diff or raw_diff
+            raw["reviewable_lines"] = filtered.reviewable_lines
+            raw["review_budget"] = filtered.budget
+            raw["skipped_review_files"] = dict(filtered.skipped_files)
             logger.info(
                 "Pre-fetched PR #%d diff (%d files, %d kept, churn=%d, sha=%s) for review execution",
                 pr_num_int,
@@ -210,6 +213,8 @@ def _prefetch_pr_diff(gh: Github, repo_name: str, payload: dict[str, Any]) -> No
                         filtered_inc = filter_review_diff(inc_raw_diff)
                         raw["incremental_diff"] = filtered_inc.filtered_diff or inc_raw_diff
                         raw["incremental_files"] = inc_changed_files
+                        raw["incremental_reviewable_lines"] = filtered_inc.reviewable_lines
+                        raw["incremental_budget"] = filtered_inc.budget
                         raw["is_incremental"] = True
                         raw["incremental_base_sha"] = before_sha
                         raw["incremental_head_sha"] = head_sha

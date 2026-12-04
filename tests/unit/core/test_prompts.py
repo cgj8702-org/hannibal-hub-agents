@@ -352,3 +352,27 @@ def test_modular_prompt_blocks_defined() -> None:
     assert "THE FILTER: OBSERVABLE AT THE LINE STANDARD" in THE_FILTER_OBSERVABLE_AT_LINE
     assert "Delete Questions" in THE_FILTER_OBSERVABLE_AT_LINE
     assert not hasattr(prompts, "SINGLE_TURN_AUDIT_DIRECTIVE")
+
+
+def test_build_user_message_renders_diff_scope_and_budget() -> None:
+    """build_user_message renders reviewable churn, benchmark budget, and omitted files cleanly."""
+    event_data: dict[str, Any] = {
+        "canonical": "pull_request.opened",
+        "repository": {"full_name": "owner/repo"},
+        "sender": {"login": "developer"},
+        "raw_payload": {
+            "pull_request": {"number": 77, "title": "Add guard"},
+            "changed_files": ["src/app.py", "uv.lock"],
+            "pr_diff": "diff --git a/src/app.py b/src/app.py\n+x = 1",
+            "reviewable_lines": 120,
+            "review_budget": 3,
+            "skipped_review_files": {"uv.lock": "lockfile"},
+        },
+    }
+
+    text = build_user_message(event_data).parts[0].text or ""
+    assert "Diff Scope & Verification Budget" in text
+    assert "**120** reviewable lines" in text
+    assert "up to ~3 concrete issue(s)" in text
+    assert "uv.lock (lockfile)" in text
+    assert "file_audit_notes" in text

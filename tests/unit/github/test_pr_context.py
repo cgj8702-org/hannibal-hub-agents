@@ -78,6 +78,9 @@ def test_prefetch_pr_diff_populates_payload() -> None:
     assert raw["diff_sha"] == "f" * 40
     assert raw["base_sha"] == "b" * 40
     assert payload["base_sha"] == "b" * 40
+    assert raw["reviewable_lines"] >= 1
+    assert raw["review_budget"] >= 1
+    assert raw["skipped_review_files"] == {}
 
 
 def test_prefetch_inline_comment_context() -> None:
