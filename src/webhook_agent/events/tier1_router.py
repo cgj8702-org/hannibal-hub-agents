@@ -20,6 +20,9 @@ from enum import Enum
 from typing import Any
 from unittest.mock import NonCallableMock
 
+import httpx
+from github import GithubException
+
 from webhook_agent.commands import has_review_slash_command
 from webhook_agent.constants import DEFAULT_ENABLE_AUTOMATIC_PR_REVIEWS
 from webhook_agent.core.cancellation import pr_closed_registry
@@ -40,6 +43,28 @@ from webhook_agent.review.fast_path import (
 from webhook_agent.review.writeback_policy import is_automatic_pr_review_enabled
 
 logger = logging.getLogger("webhook_agent.events.router")
+
+# event_filter.route_event maps ("pull_request", "review_requested") -> "pull_request_review_requested",
+# while upstream payloads or callers may supply the dotted form "pull_request.review_requested".
+# Match both spellings consistently so auto-review and duplicate-review gates never bypass either.
+_REVIEW_REQUESTED_EVENTS: frozenset[str] = frozenset(
+    {
+        "pull_request_review_requested",
+        "pull_request.review_requested",
+    }
+)
+
+
+def _is_transient_github_or_network_error(exc: Exception) -> bool:
+    """Return True for retryable GitHub API or transport errors during live PR verification."""
+    if isinstance(exc, GithubException):
+        status = getattr(exc, "status", None)
+        if status in (429, 500, 502, 503, 504) or (isinstance(status, int) and status >= 500):
+            return True
+        return status == 403 and any(
+            kw in str(exc).lower() for kw in ("rate limit", "secondary", "abuse", "retry")
+        )
+    return isinstance(exc, (TimeoutError, ConnectionError, OSError, httpx.TransportError))
 
 
 class Tier1Status(Enum):
@@ -262,7 +287,7 @@ def handle_tier_1_programmatic(
         "is_automatic_pr_review_enabled", is_automatic_pr_review_enabled
     )
     if (
-        (canonical in GATED_EVENTS or canonical == "pull_request_review_requested")
+        (canonical in GATED_EVENTS or canonical in _REVIEW_REQUESTED_EVENTS)
         and not check_auto_review()
         and not has_slash_override
     ):
@@ -314,7 +339,7 @@ def handle_tier_1_programmatic(
         is_pr_event
         and head_sha
         and pr_num_int is not None
-        and (canonical in GATED_EVENTS or canonical == "pull_request_review_requested")
+        and (canonical in GATED_EVENTS or canonical in _REVIEW_REQUESTED_EVENTS)
         and gh is not None
     ):
         try:
@@ -349,6 +374,16 @@ def handle_tier_1_programmatic(
                 )
                 return Tier1Status.TERMINAL
         except Exception as live_err:
+            if _is_transient_github_or_network_error(live_err):
+                logger.warning(
+                    "⚠️ Transient error verifying live PR head for %s#%s (commit %s): %s — "
+                    "re-raising for Pub/Sub retry.",
+                    repo_name,
+                    pr_number,
+                    head_sha[:7] if head_sha else "unknown",
+                    live_err,
+                )
+                raise
             logger.warning(
                 "⚠️ Could not verify live PR head for %s#%s (commit %s): %s — "
                 "deferring to avoid reviewing stale data.",
