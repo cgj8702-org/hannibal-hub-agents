@@ -80,7 +80,7 @@ def test_process_event_skips_agent_run_on_closed_pr(monkeypatch: pytest.MonkeyPa
     mock_repo.get_pull.return_value = mock_pr
 
     processor = WebhookProcessor()
-    processor._agent_core = mock_agent
+    processor._webhook_agent = mock_agent
     processor._gh = mock_gh
 
     payload = {
