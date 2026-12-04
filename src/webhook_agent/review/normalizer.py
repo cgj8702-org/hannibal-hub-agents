@@ -35,8 +35,8 @@ def clean_field_string(val: Any) -> Any:
 
 
 NOT_CHEAP_MARKERS = re.compile(
-    r"\btrace\b|\bassum\w*\b|consider the case|if an attacker|"
-    r"\bsimulat\w*\b|\bimagine\b|run the code|execute\b|another file|"
+    r"\bassum\w*\b|consider the case|if an attacker|"
+    r"\bsimulat\w*\b|\bimagine\b|run the code|execute\b|"
     r"\bgrep the repo\b|across (the )?(repo|codebase)",
     re.IGNORECASE,
 )
@@ -105,11 +105,35 @@ def is_not_cheap_finding(verify_steps: str) -> bool:
     return bool(NOT_CHEAP_MARKERS.search(verify_steps))
 
 
+def _normalize_file_audit_notes(normalized: dict[str, Any]) -> None:
+    """Normalize per-file audit walkthrough notes into clean stripped strings."""
+    raw_notes = normalized.get("file_audit_notes") or normalized.get("files_examined")
+    clean_notes: list[str] = []
+    if isinstance(raw_notes, list):
+        for item in raw_notes:
+            if isinstance(item, str) and item.strip():
+                clean_notes.append(clean_field_string(item.strip()))
+            elif isinstance(item, dict):
+                path_val = str(
+                    item.get("path") or item.get("file") or item.get("file_path") or ""
+                ).strip()
+                note_val = str(
+                    item.get("notes") or item.get("summary") or item.get("checks") or ""
+                ).strip()
+                combined = (
+                    f"{path_val}: {note_val}" if (path_val and note_val) else (note_val or path_val)
+                )
+                if combined:
+                    clean_notes.append(clean_field_string(combined))
+    normalized["file_audit_notes"] = clean_notes
+
+
 def normalize_code_review_payload(data: Any) -> Any:
     """Normalize and repair raw dictionary payload before CodeReviewResponse validation."""
     if not isinstance(data, dict):
         return data
     normalized = dict(data)
+    _normalize_file_audit_notes(normalized)
 
     if normalized.get("verdict"):
         v_val = str(normalized["verdict"]).strip().upper()
@@ -470,6 +494,7 @@ def normalize_sync_review_payload(data: Any) -> Any:
     if not isinstance(data, dict):
         return data
     normalized = dict(data)
+    _normalize_file_audit_notes(normalized)
 
     if normalized.get("verdict"):
         v_val = str(normalized["verdict"]).strip().upper()

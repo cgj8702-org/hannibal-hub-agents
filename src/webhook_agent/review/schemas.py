@@ -474,16 +474,9 @@ def is_unmitigated_breaking_risk(risk: str, recommendation: str = "") -> bool:
 class CodeReviewResponse(BaseModel):
     """Structured Pydantic model for full initial PR code reviews."""
 
-    executive_summary: str = Field(
-        description="1-2 sentences summarizing PR goal, overall quality, and verdict rationale"
-    )
-    verdict: Literal["APPROVE", "REQUEST_CHANGES", "COMMENT"] | None = Field(
-        default=None,
-        description="Optional explicit review verdict (APPROVE, REQUEST_CHANGES, COMMENT)",
-    )
-    scorecard: list[ScorecardItem] = Field(
+    file_audit_notes: list[str] = Field(
         default_factory=list,
-        description="Systematic evaluation across mandatory audit dimensions",
+        description="Per-file audit walkthrough documenting inspected full files, failure/edge paths, callers, and tests BEFORE concluding verdict",
     )
     candidate_findings: list[CandidateFinding] = Field(
         default_factory=list,
@@ -499,11 +492,15 @@ class CodeReviewResponse(BaseModel):
     )
     minor_suggestions: list[IssueItem] = Field(
         default_factory=list,
-        description="Non-blocking actionable suggestions for refactoring, performance, or readability",
+        description="Non-blocking actionable suggestions, boundary gaps, shallow tests, or maintainability defects",
     )
     risks_and_edge_cases: list[RiskItem] = Field(
         default_factory=list,
         description="Key risks or edge cases identified during analysis",
+    )
+    scorecard: list[ScorecardItem] = Field(
+        default_factory=list,
+        description="Systematic evaluation across mandatory audit dimensions",
     )
     verified_invariants: list[str] = Field(
         default_factory=list,
@@ -520,6 +517,13 @@ class CodeReviewResponse(BaseModel):
     context_gaps: list[str] = Field(
         default_factory=list,
         description="Missing context or empty list if fully understood",
+    )
+    verdict: Literal["APPROVE", "REQUEST_CHANGES", "COMMENT"] | None = Field(
+        default=None,
+        description="Optional explicit review verdict (APPROVE, REQUEST_CHANGES, COMMENT)",
+    )
+    executive_summary: str = Field(
+        description="1-2 sentences summarizing PR goal, overall quality, and verdict rationale"
     )
     model: str | None = Field(
         default=None,
@@ -558,18 +562,13 @@ class CodeReviewResponse(BaseModel):
 class SyncReviewResponse(BaseModel):
     """Structured Pydantic model for incremental PR synchronization re-reviews."""
 
-    summary: str = Field(description="1-2 sentences summarizing incremental commit changes")
-    verdict: Literal["APPROVE", "REQUEST_CHANGES", "COMMENT"] | None = Field(
-        default=None,
-        description="Optional explicit review verdict (APPROVE, REQUEST_CHANGES, COMMENT)",
+    file_audit_notes: list[str] = Field(
+        default_factory=list,
+        description="Per-file audit walkthrough documenting inspected full files, failure/edge paths, callers, and tests BEFORE concluding verdict",
     )
     resolutions: list[SyncResolutionItem] = Field(
         default_factory=list,
         description="Resolution status for all previously requested findings",
-    )
-    scorecard: list[ScorecardItem] = Field(
-        default_factory=list,
-        description="Systematic evaluation across mandatory audit dimensions for incremental diff",
     )
     candidate_findings: list[CandidateFinding] = Field(
         default_factory=list,
@@ -585,11 +584,15 @@ class SyncReviewResponse(BaseModel):
     )
     minor_suggestions: list[IssueItem] = Field(
         default_factory=list,
-        description="Non-blocking minor suggestions or maintainability notes introduced in this update",
+        description="Non-blocking minor suggestions, boundary gaps, shallow tests, or maintainability notes introduced in this update",
     )
     risks_and_edge_cases: list[RiskItem] = Field(
         default_factory=list,
         description="Key risks or edge cases identified during analysis",
+    )
+    scorecard: list[ScorecardItem] = Field(
+        default_factory=list,
+        description="Systematic evaluation across mandatory audit dimensions for incremental diff",
     )
     verified_invariants: list[str] = Field(
         default_factory=list,
@@ -603,6 +606,11 @@ class SyncReviewResponse(BaseModel):
         default_factory=list,
         description="Claims, residual uncertainty, or hypotheses that could not be fully verified against the diff.",
     )
+    verdict: Literal["APPROVE", "REQUEST_CHANGES", "COMMENT"] | None = Field(
+        default=None,
+        description="Optional explicit review verdict (APPROVE, REQUEST_CHANGES, COMMENT)",
+    )
+    summary: str = Field(description="1-2 sentences summarizing incremental commit changes")
     model: str | None = Field(
         default=None,
         description="Name of the model that conducted the sync review, for audit and provenance",

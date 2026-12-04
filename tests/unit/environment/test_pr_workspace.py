@@ -347,3 +347,72 @@ def test_pr_workspace_caller_exception_propagates_cleanly():
                 raise CustomCallerError("caller blew up")
 
     asyncio.run(_run())
+
+
+def test_pr_workspace_empty_directories_cannot_bypass_max_files(caplog):
+    """Archives with >MAX_FILES empty directory members must be rejected."""
+
+    async def _run():
+        mock_gh = MagicMock()
+        mock_gh.get_repo.return_value.get_archive_link.return_value = "https://archive.tar.gz"
+
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            for i in range(MAX_FILES + 5):
+                ti = tarfile.TarInfo(f"root/dir_{i}")
+                ti.type = tarfile.DIRTYPE
+                tar.addfile(ti)
+        tar_bytes = buf.getvalue()
+
+        client = MockAsyncClient(MockStreamResponse([tar_bytes]))
+        with caplog.at_level(logging.WARNING), patch("httpx.AsyncClient", return_value=client):
+            async with pr_workspace(mock_gh, "owner/repo", "headsha123") as env:
+                assert env is None
+
+        assert "Archive exceeded max file count limit" in caplog.text
+
+    asyncio.run(_run())
+
+
+def test_pr_workspace_closes_temp_archive_before_yield_and_uses_to_thread():
+    """temp_archive is closed before yielding env, and blocking calls run via asyncio.to_thread."""
+    import tempfile
+
+    async def _run():
+        tar_bytes = _create_test_tarball({"README.md": b"# Hi"})
+        mock_gh = MagicMock()
+        mock_gh.get_repo.return_value.get_archive_link.return_value = "https://archive.tar.gz"
+        client = MockAsyncClient(MockStreamResponse([tar_bytes]))
+
+        created_files = []
+        real_temp_file = tempfile.TemporaryFile
+
+        def _spy_temp_file(*args, **kwargs):
+            f = real_temp_file(*args, **kwargs)
+            created_files.append(f)
+            return f
+
+        to_thread_calls: list[str] = []
+        real_to_thread = asyncio.to_thread
+
+        async def _spy_to_thread(fn, *args, **kwargs):
+            to_thread_calls.append(getattr(fn, "__name__", repr(fn)))
+            return await real_to_thread(fn, *args, **kwargs)
+
+        with (
+            patch("httpx.AsyncClient", return_value=client),
+            patch("tempfile.TemporaryFile", side_effect=_spy_temp_file),
+            patch(
+                "webhook_agent.environment.pr_workspace.asyncio.to_thread",
+                side_effect=_spy_to_thread,
+            ),
+        ):
+            async with pr_workspace(mock_gh, "owner/repo", "headsha123") as env:
+                assert env is not None
+                assert len(created_files) == 1
+                assert created_files[0].closed is True
+
+        assert "_fetch_archive_url" in to_thread_calls
+        assert "_extract_tar_archive" in to_thread_calls
+
+    asyncio.run(_run())

@@ -1138,11 +1138,23 @@ def test_enforce_verdict_repairs_citations_before_grounding_telemetry(
         "]}"
     )
 
+    state = {
+        "deterministic_contract_scorecard_item": {
+            "dimension": "Contract Integrity",
+            "status": "PASS",
+            "notes": "PASS: Clean.",
+        },
+        "deterministic_test_scorecard_item": {
+            "dimension": "Test Coverage & Regressions",
+            "status": "PASS",
+            "notes": "PASS: Clean.",
+        },
+    }
     with (
         use_environment(LocalEnvironment(tmp_path)),
         caplog.at_level(logging.INFO, logger="webhook_agent.review"),
     ):
-        rendered, verdict, _ = _enforce_verdict(payload, "APPROVE", pr=mock_pr)
+        rendered, verdict, _ = _enforce_verdict(payload, "APPROVE", pr=mock_pr, state=state)
 
     assert verdict == "APPROVE"
     assert "src/webhook_agent/models/model_chain.py:304" in rendered

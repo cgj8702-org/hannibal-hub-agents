@@ -318,6 +318,16 @@ def test_enforce_verdict_citation_grounding_shadow_mode_logs_telemetry(
     state = {
         "deterministic_diff_text": diff_text,
         "deterministic_changed_files": ["src/app.py"],
+        "deterministic_contract_scorecard_item": {
+            "dimension": "Contract Integrity",
+            "status": "PASS",
+            "notes": "Clean.",
+        },
+        "deterministic_test_scorecard_item": {
+            "dimension": "Test Coverage & Regressions",
+            "status": "PASS",
+            "notes": "Clean.",
+        },
     }
 
     import logging
@@ -325,9 +335,11 @@ def test_enforce_verdict_citation_grounding_shadow_mode_logs_telemetry(
     with caplog.at_level(logging.INFO):
         _, verdict, _ = _enforce_verdict(json_body, "APPROVE", state=state)
 
-    # In shadow mode (STRICT_REVIEW_GROUNDING=0), verdict is not downgraded
-    assert verdict == "APPROVE"
-    # But telemetry log MUST be emitted
+    # In shadow mode (STRICT_REVIEW_GROUNDING=0), Strict Grounding Gate does not fire,
+    # while non-empty minor_suggestions still enforce COMMENT instead of APPROVE.
+    assert verdict == "COMMENT"
+    assert "Strict Grounding Gate" not in caplog.text
+    # Telemetry log MUST still be emitted
     assert "🔎 [Grounding Telemetry]" in caplog.text
     assert "hard:path_not_changed" in caplog.text
 
@@ -359,6 +371,16 @@ def test_enforce_verdict_citation_grounding_strict_mode_downgrades_to_comment(
     state = {
         "deterministic_diff_text": diff_text,
         "deterministic_changed_files": ["src/app.py"],
+        "deterministic_contract_scorecard_item": {
+            "dimension": "Contract Integrity",
+            "status": "PASS",
+            "notes": "Clean.",
+        },
+        "deterministic_test_scorecard_item": {
+            "dimension": "Test Coverage & Regressions",
+            "status": "PASS",
+            "notes": "Clean.",
+        },
     }
 
     import logging
@@ -366,10 +388,9 @@ def test_enforce_verdict_citation_grounding_strict_mode_downgrades_to_comment(
     with caplog.at_level(logging.INFO):
         _, verdict, _ = _enforce_verdict(json_body, "APPROVE", state=state)
 
-    # In Strict Mode: Hard citation failure forces downgrade to COMMENT
+    # Strict Grounding Gate detects the hard failure and verdict is clamped to COMMENT
     assert verdict == "COMMENT"
     assert "Strict Grounding Gate: Hard citation failures" in caplog.text
-    assert "Downgrading APPROVE to COMMENT" in caplog.text
 
 
 def test_enforce_verdict_citation_grounding_clean_citations(
@@ -396,6 +417,16 @@ def test_enforce_verdict_citation_grounding_clean_citations(
     state = {
         "deterministic_diff_text": diff_text,
         "deterministic_changed_files": ["src/app.py"],
+        "deterministic_contract_scorecard_item": {
+            "dimension": "Contract Integrity",
+            "status": "PASS",
+            "notes": "Clean.",
+        },
+        "deterministic_test_scorecard_item": {
+            "dimension": "Test Coverage & Regressions",
+            "status": "PASS",
+            "notes": "Clean.",
+        },
     }
 
     import logging
@@ -403,7 +434,8 @@ def test_enforce_verdict_citation_grounding_clean_citations(
     with caplog.at_level(logging.INFO):
         _, verdict, _ = _enforce_verdict(json_body, "APPROVE", state=state)
 
-    assert verdict == "APPROVE"
+    # Valid minor_suggestions trigger advisory COMMENT cleanly with zero grounding warnings
+    assert verdict == "COMMENT"
     assert "🔎 [Grounding Telemetry]" not in caplog.text
 
 
@@ -429,6 +461,16 @@ def test_enforce_verdict_partitions_unverified_invariants() -> None:
     state = {
         "deterministic_diff_text": diff_text,
         "deterministic_changed_files": ["src/app.py"],
+        "deterministic_contract_scorecard_item": {
+            "dimension": "Contract Integrity",
+            "status": "PASS",
+            "notes": "Clean.",
+        },
+        "deterministic_test_scorecard_item": {
+            "dimension": "Test Coverage & Regressions",
+            "status": "PASS",
+            "notes": "Clean.",
+        },
     }
 
     rendered_body, verdict, _ = _enforce_verdict(json_body, "APPROVE", state=state)
@@ -475,11 +517,21 @@ def test_enforce_verdict_purges_hallucinated_semantic_invariants() -> None:
     state = {
         "deterministic_diff_text": diff_text,
         "deterministic_changed_files": ["src/app.py"],
+        "deterministic_contract_scorecard_item": {
+            "dimension": "Contract Integrity",
+            "status": "PASS",
+            "notes": "Clean.",
+        },
+        "deterministic_test_scorecard_item": {
+            "dimension": "Test Coverage & Regressions",
+            "status": "PASS",
+            "notes": "Clean.",
+        },
     }
 
     rendered_body, verdict, _ = _enforce_verdict(json_body, "APPROVE", state=state)
 
-    assert verdict == "APPROVE"
+    assert verdict == "COMMENT"
     assert "### 6. Verified Invariants" in rendered_body
     assert "- [x] Worker execution logic verified (`src/app.py:1`)" in rendered_body
     assert "### 7. Semantic Invariants (Model-Asserted)" in rendered_body
@@ -804,7 +856,7 @@ def test_has_grounding_bypass_label() -> None:
     assert has_grounding_bypass_label(MockPR(["skip-grounding-gate"])) is True
 
 
-def test_enforce_verdict_test_coverage_warn_does_not_block_approval() -> None:
+def test_enforce_verdict_test_coverage_warn_blocks_approval() -> None:
     review_dict: dict[str, Any] = {
         "verdict": "APPROVE",
         "executive_summary": "All checks passed cleanly.",
@@ -829,8 +881,8 @@ def test_enforce_verdict_test_coverage_warn_does_not_block_approval() -> None:
     }
 
     rendered_body, enforced_verdict, _ = _enforce_verdict(json_body, "APPROVE", state=state)
-    # Dimension 5 produces soft WARN, never mechanical FAIL: APPROVE is preserved!
-    assert enforced_verdict == "APPROVE"
+    # Dimension 5 WARN blocks APPROVE and clamps to COMMENT
+    assert enforced_verdict == "COMMENT"
     assert "65.0%" in rendered_body
     assert "⚠️ WARN" in rendered_body
 
@@ -865,7 +917,12 @@ def test_enforce_verdict_tautological_test_coverage_fail_locks_verdict_to_reques
     assert "Tautological test defect(s) detected" in rendered_body
 
 
-def test_enforce_verdict_grounding_emergency_bypass_label(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_enforce_verdict_grounding_emergency_bypass_label(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
     monkeypatch.setenv("STRICT_REVIEW_GROUNDING", "1")
 
     class MockLabel:
@@ -879,6 +936,8 @@ def test_enforce_verdict_grounding_emergency_bypass_label(monkeypatch: pytest.Mo
 
         def get_reviews(self):
             return []
+
+    from webhook_agent.review.review_enforcer import _handle_strict_grounding_gate
 
     review_dict: dict[str, Any] = {
         "verdict": "APPROVE",
@@ -898,34 +957,73 @@ def test_enforce_verdict_grounding_emergency_bypass_label(monkeypatch: pytest.Mo
     }
     json_body = json.dumps(review_dict)
     diff_text = "diff --git a/src/main.py b/src/main.py\n--- a/src/main.py\n+++ b/src/main.py\n@@ -1,1 +1,1 @@\n-old\n+new\n"
+    clean_det = {
+        "deterministic_contract_scorecard_item": {
+            "dimension": "Contract Integrity",
+            "status": "PASS",
+            "notes": "Clean.",
+        },
+        "deterministic_test_scorecard_item": {
+            "dimension": "Test Coverage & Regressions",
+            "status": "PASS",
+            "notes": "Clean.",
+        },
+    }
 
-    # 1. Without emergency bypass label: strict grounding downgrades APPROVE to COMMENT
+    # 1. Without emergency bypass label: strict grounding fires and downgrades APPROVE to COMMENT
     pr_without_bypass = MockPR([])
     state_no_bypass = {
         "deterministic_diff_text": diff_text,
         "deterministic_changed_files": ["src/main.py"],
+        **clean_det,
     }
-    _, verdict_no_bypass, _ = _enforce_verdict(
-        json_body,
-        "APPROVE",
-        pr=pr_without_bypass,
-        state=state_no_bypass,
-    )
+    with caplog.at_level(logging.INFO, logger="webhook_agent.review_enforcer"):
+        _, verdict_no_bypass, _ = _enforce_verdict(
+            json_body,
+            "APPROVE",
+            pr=pr_without_bypass,
+            state=state_no_bypass,
+        )
     assert verdict_no_bypass == "COMMENT"
+    assert "Strict Grounding Gate: Hard citation failures" in caplog.text
 
-    # 2. With emergency bypass label: APPROVE is preserved despite ungrounded citations!
+    # 2. With emergency bypass label: Strict Grounding Gate itself is bypassed cleanly
+    caplog.clear()
     pr_with_bypass = MockPR([MockLabel("skip-grounding-gate")])
     state_with_bypass = {
         "deterministic_diff_text": diff_text,
         "deterministic_changed_files": ["src/main.py"],
+        **clean_det,
     }
-    _, verdict_with_bypass, _ = _enforce_verdict(
-        json_body,
-        "APPROVE",
-        pr=pr_with_bypass,
-        state=state_with_bypass,
+    with caplog.at_level(logging.INFO, logger="webhook_agent.review_enforcer"):
+        _, _verdict_with_bypass, _ = _enforce_verdict(
+            json_body,
+            "APPROVE",
+            pr=pr_with_bypass,
+            state=state_with_bypass,
+        )
+    assert "Bypassed via emergency label 'skip-grounding-gate'" in caplog.text
+    assert "Hard citation failures" not in caplog.text
+    assert (
+        _handle_strict_grounding_gate(
+            has_hard=True,
+            grounding_issues=[],
+            pr=pr_with_bypass,
+            pr_label="#42",
+            enforced_verdict="APPROVE",
+        )
+        == "APPROVE"
     )
-    assert verdict_with_bypass == "APPROVE"
+    assert (
+        _handle_strict_grounding_gate(
+            has_hard=True,
+            grounding_issues=[],
+            pr=pr_without_bypass,
+            pr_label="#42",
+            enforced_verdict="APPROVE",
+        )
+        == "COMMENT"
+    )
 
 
 def test_enforce_verdict_recovers_scorecard_invariants() -> None:
@@ -956,6 +1054,16 @@ def test_enforce_verdict_recovers_scorecard_invariants() -> None:
     state = {
         "deterministic_diff_text": diff_text,
         "deterministic_changed_files": ["src/app.py"],
+        "deterministic_contract_scorecard_item": {
+            "dimension": "Contract Integrity",
+            "status": "PASS",
+            "notes": "Clean.",
+        },
+        "deterministic_test_scorecard_item": {
+            "dimension": "Test Coverage & Regressions",
+            "status": "PASS",
+            "notes": "Clean.",
+        },
     }
 
     rendered_body, verdict, _ = _enforce_verdict(json_body, "APPROVE", state=state)

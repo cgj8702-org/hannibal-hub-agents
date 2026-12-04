@@ -86,6 +86,58 @@ class PreAuditDossier:
     full_files_included: int = 0
 
 
+def _collect_full_file_blocks(
+    py_files: list[str],
+    repo_root_path: Path,
+    tier: str,
+) -> tuple[list[str], int]:
+    """Collect bounded full-file markdown blocks for modified Python files."""
+    is_paid = tier == "paid"
+    max_files = 10 if is_paid else 3
+    max_lines = 200 if is_paid else 120
+    max_total_bytes = None if is_paid else 12_000
+
+    candidates: list[tuple[int, str, str]] = []
+    scan_paths = py_files[:10] if is_paid else py_files
+    for mf in scan_paths:
+        file_disk_path = repo_root_path / mf
+        if not file_disk_path.exists() or not file_disk_path.is_file():
+            continue
+        try:
+            content = file_disk_path.read_text(encoding="utf-8", errors="replace")
+        except Exception as exc:
+            logger.debug("Failed reading file %s for dossier inclusion: %s", mf, exc)
+            continue
+        if len(content.splitlines()) <= max_lines:
+            candidates.append((len(content.encode("utf-8")), mf, content))
+
+    if not is_paid:
+        candidates.sort(key=lambda item: (item[0], item[1]))
+
+    file_blocks: list[str] = []
+    total_bytes = 0
+    for byte_len, mf, content in candidates:
+        if len(file_blocks) >= max_files:
+            break
+        if max_total_bytes is not None and total_bytes + byte_len > max_total_bytes:
+            continue
+        file_blocks.append(f"#### `{mf}`\n```python\n{content}\n```")
+        total_bytes += byte_len
+
+    return file_blocks, len(file_blocks)
+
+
+def _format_dimension_status(dim_label: str, status: str, notes: str, enforce_msg: str) -> str:
+    """Format static pre-audit status without priming the reviewer to blindly copy PASS."""
+    if status == "PASS":
+        return (
+            f"**Static Pre-Audit Note ({dim_label})**: 0 static hits detected — "
+            "active semantic and edge-case verification via `read_file`/`search_files` is still required.\n"
+            f"**Details**: {notes}"
+        )
+    return f"**{dim_label} Evaluated Status**: `{status}`\n**Notes**: {notes}\n\n{enforce_msg}"
+
+
 def compile_pre_audit_dossier(
     changed_files: list[str],
     pr_diff_text: str,
@@ -335,31 +387,22 @@ def compile_pre_audit_dossier(
             f"Use these findings to focus your audit on structural defects, risk areas, and verified AST nodes."
         )
 
-    # 2. Surgical Enclosing AST Scope Context (All Tiers)
+    # 2. Surgical Enclosing AST Scope Context & Bounded Full-File Context (All Tiers)
     full_files_count = 0
     if repo_root_path is not None:
         enclosing_blocks = extract_enclosing_ast_blocks(pr_diff_text, repo_root=repo_root_path)
         if enclosing_blocks:
             dossier_sections.append(format_enclosing_scopes_markdown(enclosing_blocks))
 
-        if tier == "paid":
-            file_blocks: list[str] = []
-            for mf in py_files[:10]:
-                file_disk_path = repo_root_path / mf
-                if file_disk_path.exists() and file_disk_path.is_file():
-                    try:
-                        content = file_disk_path.read_text(encoding="utf-8", errors="replace")
-                        if len(content.splitlines()) <= 200:
-                            file_blocks.append(f"#### `{mf}`\n```python\n{content}\n```")
-                            full_files_count += 1
-                    except Exception as exc:
-                        logger.debug("Failed reading file %s for dossier inclusion: %s", mf, exc)
-            if file_blocks:
-                dossier_sections.append(
-                    "### 📂 Full Source File Context (Paid Tier High-Capacity Mode)\n"
-                    "The complete contents of small modified files are provided below for end-to-end structural verification:\n\n"
-                    + "\n\n".join(file_blocks)
-                )
+        file_blocks, full_files_count = _collect_full_file_blocks(py_files, repo_root_path, tier)
+        if file_blocks:
+            if tier == "paid":
+                header = "### 📂 Full Source File Context (Paid Tier High-Capacity Mode)"
+                intro = "The complete contents of small modified files are provided below for end-to-end structural verification:"
+            else:
+                header = "### 📂 Full Source File Context (Compact Workspace Mode)"
+                intro = "The complete contents of compact modified files are provided below alongside the diff (use `read_file` for any larger or omitted files):"
+            dossier_sections.append(f"{header}\n{intro}\n\n" + "\n\n".join(file_blocks))
 
     # 3. Cross-File Symbol Contract Analysis
     if contract_item is not None:
@@ -372,13 +415,17 @@ def compile_pre_audit_dossier(
             impact_text = (
                 "\n\n".join(impact_blocks) if impact_blocks else "No broken call sites detected."
             )
+            status_block = _format_dimension_status(
+                "Dimension 4 (Contract Integrity)",
+                contract_item.status,
+                contract_item.notes,
+                "Verify whether external callers are broken and enforce Dimension 4 (Contract Integrity).",
+            )
             dossier_sections.append(
                 f"### 🕸️ Cross-File Contract & Symbol Impact Analysis\n"
                 f"The static symbol dependency engine detected contract alterations and cross-file callers:\n\n"
-                f"**Dimension 4 (Contract Integrity) Evaluated Status**: `{contract_item.status}`\n"
-                f"**Notes**: {contract_item.notes}\n\n"
-                f"{impact_text}\n\n"
-                f"Verify whether external callers are broken and enforce Dimension 4 (Contract Integrity)."
+                f"{status_block}\n\n"
+                f"{impact_text}"
             )
     else:
         contract_item = ScorecardItem(
@@ -396,11 +443,13 @@ def compile_pre_audit_dossier(
             cov_note = (
                 f"\n**Diff Test Coverage**: `{diff_pct:.1f}%`\n" if diff_pct is not None else ""
             )
-            dossier_sections.append(
-                f"{test_md}{cov_note}\n"
-                f"**Dimension 5 (Test Coverage & Regressions) Evaluated Status**: `{test_item.status}`\n"
-                f"**Notes**: {test_item.notes}"
+            test_status_block = _format_dimension_status(
+                "Dimension 5 (Test Coverage & Regressions)",
+                test_item.status,
+                test_item.notes,
+                "Verify test quality, edge assertions, and regressions directly with `read_file`.",
             )
+            dossier_sections.append(f"{test_md}{cov_note}\n{test_status_block}")
     else:
         test_item = ScorecardItem(
             dimension="Test Coverage & Regressions",
@@ -413,13 +462,16 @@ def compile_pre_audit_dossier(
         if sec_report is not None and (
             sec_report.active_findings() or sec_item.status in ("FAIL", "WARN")
         ):
+            sec_status_block = _format_dimension_status(
+                "Dimension 3 (Security & Secrets)",
+                sec_item.status,
+                sec_item.notes,
+                "Enforce Dimension 3 (Security & Secrets) in the review scorecard. Proven defects mechanically prevent approval.",
+            )
             dossier_sections.append(
                 f"### 🛡️ Deterministic Security Pre-Audit Findings\n"
                 f"{sec_report.to_markdown()}\n\n"
-                f"**Dimension 3 (Security & Secrets) Evaluated Status**: `{sec_item.status}`\n"
-                f"**Notes**: {sec_item.notes}\n\n"
-                f"Enforce Dimension 3 (Security & Secrets) in the review scorecard. "
-                f"Proven defects mechanically prevent approval."
+                f"{sec_status_block}"
             )
     else:
         sec_item = ScorecardItem(
@@ -433,13 +485,16 @@ def compile_pre_audit_dossier(
         if conc_report is not None and (
             conc_report.findings or conc_item.status in ("FAIL", "WARN")
         ):
+            conc_status_block = _format_dimension_status(
+                "Dimension 2 (Concurrency & State)",
+                conc_item.status,
+                conc_item.notes,
+                "Enforce Dimension 2 (Concurrency & State) in the review scorecard. Removing locks or transactions around shared state mutations mechanically prevents approval.",
+            )
             dossier_sections.append(
                 f"### ⚡ Deterministic Concurrency Pre-Audit Findings\n"
                 f"{conc_report.to_markdown()}\n\n"
-                f"**Dimension 2 (Concurrency & State) Evaluated Status**: `{conc_item.status}`\n"
-                f"**Notes**: {conc_item.notes}\n\n"
-                f"Enforce Dimension 2 (Concurrency & State) in the review scorecard. "
-                f"Removing locks or transactions around shared state mutations mechanically prevents approval."
+                f"{conc_status_block}"
             )
     else:
         conc_item = ScorecardItem(
@@ -453,13 +508,16 @@ def compile_pre_audit_dossier(
         if loop_report is not None and (
             loop_report.findings or loop_item.status in ("FAIL", "WARN")
         ):
+            loop_status_block = _format_dimension_status(
+                "Dimension 1 (Logic & Boundaries)",
+                loop_item.status,
+                loop_item.notes,
+                "Enforce Dimension 1 (Logic & Boundaries) in the review scorecard. Non-advancing loop variables or unbounded loops mechanically prevent approval.",
+            )
             dossier_sections.append(
                 f"### 🔄 Deterministic Loop Safety Pre-Audit Findings\n"
                 f"{loop_report.to_markdown()}\n\n"
-                f"**Dimension 1 (Logic & Boundaries) Evaluated Status**: `{loop_item.status}`\n"
-                f"**Notes**: {loop_item.notes}\n\n"
-                f"Enforce Dimension 1 (Logic & Boundaries) in the review scorecard. "
-                f"Non-advancing loop variables or unbounded loops mechanically prevent approval."
+                f"{loop_status_block}"
             )
     else:
         loop_item = ScorecardItem(

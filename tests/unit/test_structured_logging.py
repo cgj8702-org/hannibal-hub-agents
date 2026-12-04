@@ -43,13 +43,15 @@ def test_agent_action_logging_populates_json_fields(
     with (
         patch("webhook_agent.processor.load_cached_token", return_value=MagicMock(token="fake")),
         patch("webhook_agent.processor.Github"),
-        patch("webhook_agent.processor.AgentCore") as mock_core_cls,
-        patch("webhook_agent.processor.evaluate_ci", return_value=MagicMock(value="pass")),
-        patch("webhook_agent.processor.last_bot_review_sha", return_value=(False, None)),
+        patch("webhook_agent.processor.WebhookAgent") as mock_core_cls,
+        patch(
+            "webhook_agent.events.tier1_router.evaluate_ci", return_value=MagicMock(value="pass")
+        ),
+        patch("webhook_agent.events.tier1_router.last_bot_review_sha", return_value=(False, None)),
         caplog.at_level(logging.DEBUG),
     ):
         mock_agent = MagicMock()
-        mock_agent.run.return_value = [mock_result]
+        mock_agent.plan_and_execute.return_value = [mock_result]
         mock_core_cls.return_value = mock_agent
 
         processor.process_event(payload, ci_verified=True)
@@ -95,13 +97,15 @@ def test_webhook_processing_started_and_completed_json_fields(
     with (
         patch("webhook_agent.processor.load_cached_token", return_value=MagicMock(token="fake")),
         patch("webhook_agent.processor.Github"),
-        patch("webhook_agent.processor.AgentCore") as mock_core_cls,
-        patch("webhook_agent.processor.evaluate_ci", return_value=MagicMock(value="pass")),
-        patch("webhook_agent.processor.last_bot_review_sha", return_value=(False, None)),
+        patch("webhook_agent.processor.WebhookAgent") as mock_core_cls,
+        patch(
+            "webhook_agent.events.tier1_router.evaluate_ci", return_value=MagicMock(value="pass")
+        ),
+        patch("webhook_agent.events.tier1_router.last_bot_review_sha", return_value=(False, None)),
         caplog.at_level(logging.DEBUG),
     ):
         mock_agent = MagicMock()
-        mock_agent.run.return_value = []
+        mock_agent.plan_and_execute.return_value = []
         mock_core_cls.return_value = mock_agent
 
         processor.process_event(payload, ci_verified=True)

@@ -24,7 +24,6 @@ from webhook_agent.models.model_chain import (
     _is_transient_error,
     _select_model_for_event,
 )
-from webhook_agent.models.model_factory import get_adk_model
 from webhook_agent.models.rate_limiter import (
     _resolve_tier,
     extract_rate_limit_details,
@@ -45,6 +44,25 @@ logger = logging.getLogger("webhook_agent.core.execution")
 _MAX_RETRIES = int(
     os.environ.get("PRIMARY_MODEL_MAX_RETRIES") or os.environ.get("GEMMA_MODEL_MAX_RETRIES") or "10"
 )
+
+
+def _is_quota_exceeded_error(
+    error: Exception,
+    rate_details: dict[str, Any] | None = None,
+) -> bool:
+    """Return True if an exception indicates API key or model quota exhaustion."""
+    if rate_details is not None and rate_details.get("quota_type") is not None:
+        return True
+    err_str = str(error).lower()
+    err_type = type(error).__name__.lower()
+    return (
+        "429" in err_str
+        or "resource_exhausted" in err_str
+        or "resourceexhausted" in err_type
+        or "quota" in err_str
+        or "rate limit" in err_str
+        or "ratelimitexceedederror" in err_type
+    )
 
 
 def _visible_text_parts(event: Any) -> list[str]:
@@ -128,14 +146,13 @@ async def _execute_adk_runner(
     emitted_texts: list[str],
     *,
     is_code_audit: bool = False,
-    max_investigation_turns: int = 2,
-    single_turn_review: bool | None = None,
+    max_investigation_turns: int = 3,
 ) -> None:
     """Execute the ADK runner asynchronously and collect tool results and emitted text.
 
     For code PR audits (is_code_audit=True), enforces multi-turn repository investigation:
     if the model terminates Turn 1 without executing investigative tools (read_file, search_files, list_dir),
-    it prompts for mandatory codebase exploration before accepting the final review.
+    or fails review validation, it prompts for mandatory exploration/fixup before accepting the final review.
     """
     max_llm_calls = int(
         os.environ.get("MAX_AUDITOR_LLM_CALLS") or os.environ.get("ADK_MAX_LLM_CALLS") or "15"
@@ -179,6 +196,7 @@ async def _execute_adk_runner(
                                 success=is_success,
                                 detail=f"tool executed: {response.response}",
                                 action_result=resp_data,
+                                data=dict(resp_data) if isinstance(resp_data, dict) else None,
                             )
                         )
 
@@ -214,11 +232,6 @@ async def _execute_adk_runner(
             )
             last_review_failed = bool(
                 results and results[-1].tool in review_submission_tools and not results[-1].success
-            )
-            is_single_turn = (
-                single_turn_review
-                if single_turn_review is not None
-                else (os.environ.get("ENABLE_SINGLE_TURN_REVIEW", "1") == "1")
             )
 
             if has_submitted_review:
@@ -258,25 +271,6 @@ async def _execute_adk_runner(
                                     f"{err_detail}\n\n"
                                     "Your previous review tool call failed validation. You must fix these schema/grounding "
                                     "errors and call your review tool again with the corrected payload."
-                                )
-                            )
-                        ],
-                    )
-                elif is_single_turn:
-                    logger.info(
-                        "⚡ [Single-Turn Review] Model did not submit review in Turn 1 (trace: %s). Directing review submission in turn %d/%d...",
-                        trace_id[-4:],
-                        turn,
-                        max_investigation_turns,
-                    )
-                    followup_directive = genai_types.Content(
-                        role="user",
-                        parts=[
-                            genai_types.Part.from_text(
-                                text=(
-                                    "Please finalize and submit your formal code review now by calling "
-                                    "`submit_initial_review` (for opened PRs), `submit_sync_review` (for sync PRs), "
-                                    "or `review` with your complete structured verdict."
                                 )
                             )
                         ],
@@ -610,6 +604,41 @@ def _post_conversational_reply(
         )
 
 
+def _has_meaningful_writeback(results: list[ActionResult] | None) -> bool:
+    """Return True if at least one public writeback action succeeded on GitHub."""
+    if not results:
+        return False
+    writeback_tools = {
+        "review",
+        "submit_initial_review",
+        "submit_sync_review",
+        "add_comment",
+        "create_issue",
+        "resolve_review_thread",
+        "resolve_bot_review_threads",
+        "proactive_reconciliation_summary",
+    }
+    skip_prefixes = ("Skipped:", "Error:", "Deferred:")
+    for r in results:
+        tool = getattr(r, "tool", "")
+        success = getattr(r, "success", False)
+        detail = str(getattr(r, "detail", "") or "")
+        if tool in writeback_tools and success:
+            if tool in ("review", "submit_initial_review", "submit_sync_review"):
+                if detail.startswith(skip_prefixes):
+                    continue
+                act = getattr(r, "action_result", None)
+                act_text = (
+                    act.get("result", "")
+                    if isinstance(act, dict)
+                    else (act if isinstance(act, str) else "")
+                )
+                if isinstance(act_text, str) and act_text.startswith(skip_prefixes):
+                    continue
+            return True
+    return False
+
+
 def execute_agent_event(
     agent: WebhookAgent,
     event_data: dict[str, Any],
@@ -760,6 +789,10 @@ def execute_agent_event(
     comment_body = (raw.get("comment", {}) or {}).get("body", "")
 
     results: list[ActionResult] = []
+    rate_limited = False
+    fatal_error: Exception | None = None
+    post_writeback_error = False
+    short_circuited = False
 
     # Snapshot guard: the prefetched diff reflects the live PR head, which may have
     # moved past the commit this event targets. Auditing a mixed pair (diff from
@@ -827,13 +860,16 @@ def execute_agent_event(
                 return results
             event_data["resumed_checkpoint"] = resumable
 
-    # Dynamic model routing & tier sync
+    # Dynamic model routing & tier/key sync
     selected_model = _select_model_for_event(event_data)
     current_tier = getattr(agent, "_current_tier", None)
     active_tier = event_data.get("tier") or _resolve_tier()
     tier_changed = current_tier != active_tier
+    active_key = get_active_api_key().strip()
+    current_key = getattr(agent, "_current_api_key", None)
+    key_changed = isinstance(current_key, str) and bool(active_key) and current_key != active_key
 
-    if agent._current_model_name != selected_model or tier_changed:
+    if agent._current_model_name != selected_model or tier_changed or key_changed:
         agent._current_tier = active_tier
         logger.info(
             "🔀 Dynamic Model Router: assigned model %s for event '%s' (tier: %s, trace: %s)",
@@ -842,18 +878,14 @@ def execute_agent_event(
             active_tier,
             trace_id[-4:],
         )
-        if hasattr(agent, "_switch_model"):
+        if agent._current_model_name != selected_model and hasattr(agent, "_switch_model"):
             agent._switch_model(selected_model)
-        else:
-            agent._current_model_name = selected_model
-            new_model_instance = get_adk_model(
-                model_name=selected_model,
-                api_key=get_active_api_key(),
-            )
-            if hasattr(agent, "_code_auditor") and agent._code_auditor is not None:
-                agent._code_auditor.model = new_model_instance
-            if hasattr(agent, "_conversational_agent") and agent._conversational_agent is not None:
-                agent._conversational_agent.model = new_model_instance
+        elif callable(getattr(agent, "rotate_api_key", None)):
+            if agent._current_model_name != selected_model:
+                agent._current_model_name = selected_model
+            agent.rotate_api_key(active_key)
+        elif hasattr(agent, "_switch_model"):
+            agent._switch_model(selected_model)
 
     emitted_texts: list[str] = []
     final_session = None
@@ -910,7 +942,6 @@ def execute_agent_event(
     # Initialize deterministic_state with populated event_data values
     deterministic_state = {
         "is_code_audit": is_code_audit,
-        "single_turn_review": os.environ.get("ENABLE_SINGLE_TURN_REVIEW", "1") == "1",
         "model_name": agent._current_model_name,
         "active_model": agent._current_model_name,
         "repo_full_name": repo_full_name,
@@ -936,7 +967,8 @@ def execute_agent_event(
     }
 
     async def _run() -> None:
-        nonlocal results, final_session, user_message
+        nonlocal results, final_session, user_message, rate_limited
+        nonlocal fatal_error, post_writeback_error, short_circuited
         last_error = None
         agent._attempted_model_names = {agent._normalize_model_name(agent._current_model_name)}
 
@@ -1146,6 +1178,8 @@ def execute_agent_event(
                         trace_id[-4:],
                         e,
                     )
+                    short_circuited = True
+                    emitted_texts.clear()
                     results.append(
                         ActionResult(
                             tool="skip_closed_pr",
@@ -1156,77 +1190,120 @@ def execute_agent_event(
                     return
 
                 last_error = e
-                if _is_transient_error(e) and attempt < _MAX_RETRIES - 1:
-                    rate_details = extract_rate_limit_details(e)
-                    est_prompt_tokens = (len(base_prompt_text) // 4) if base_prompt_text else None
-                    model_before = agent._current_model_name
-                    next_model = agent._advance_model_chain(
-                        error=e, estimated_tokens=est_prompt_tokens
-                    )
-                    if next_model is None:
-                        break
-                    err_s = str(e).lower()
-                    quota_type = rate_details.get("quota_type")
-                    is_tpm = (
-                        quota_type == "TPM"
-                        or "token" in err_s
-                        or "tpm" in err_s
-                        or "token_count" in err_s
-                    )
-                    is_instant_failover = (
-                        (next_model != model_before)
-                        or "503" in err_s
-                        or "unavailable" in err_s
-                        or "high demand" in err_s
-                        or is_tpm
-                    )
-                    parsed_retry = rate_details.get("retry_after_seconds")
-                    if is_instant_failover:
-                        retry_delay = 0.5
-                    elif parsed_retry is not None and parsed_retry > 0:
-                        retry_delay = min(float(parsed_retry) + 0.5, 65.0)
-                    else:
-                        retry_delay = min(2.0 * (attempt + 1), 15.0)
-                    logger.warning(
-                        "Transient error on attempt %d/%d (trace: %s): %s. Active model failover -> %s (delay: %.1fs)",
-                        attempt + 1,
-                        _MAX_RETRIES,
-                        trace_id[-4:],
-                        e,
-                        agent._current_model_name,
-                        retry_delay,
-                        extra={
-                            "json_fields": {
-                                "event_type": "transient_model_error",
-                                "attempt": attempt + 1,
-                                "max_retries": _MAX_RETRIES,
-                                "trace_id": trace_id,
-                                "error": str(e),
-                                "failover_model": agent._current_model_name,
-                                "retry_delay": retry_delay,
-                            }
-                        },
-                    )
-                    if retry_delay > 0:
-                        await asyncio.sleep(retry_delay)
-                    continue
+                if _is_transient_error(e):
+                    if _has_meaningful_writeback(results):
+                        logger.warning(
+                            "Transient error occurred after meaningful writeback (trace: %s); "
+                            "skipping retry to prevent duplicate writebacks: %s",
+                            trace_id[-4:],
+                            e,
+                        )
+                        post_writeback_error = True
+                        return
 
-                logger.debug(
-                    "Non-transient error or exhausted retries: raising exception (trace: %s)",
-                    trace_id[-4:],
-                )
-                logger.exception(
-                    "ADK agent run failed (trace: %s)",
-                    trace_id[-4:],
-                )
-                results.append(
-                    ActionResult(
-                        tool="plan",
-                        success=False,
-                        detail=f"ADK agent error: {e}",
+                    if attempt < _MAX_RETRIES - 1:
+                        rate_details = extract_rate_limit_details(e)
+                        est_prompt_tokens = (
+                            (len(base_prompt_text) // 4) if base_prompt_text else None
+                        )
+                        model_before = agent._current_model_name
+                        fresh_key = get_active_api_key().strip()
+                        current_key = getattr(agent, "_current_api_key", None)
+                        rotated_key = (
+                            _is_quota_exceeded_error(e, rate_details)
+                            and isinstance(current_key, str)
+                            and bool(fresh_key)
+                            and fresh_key != current_key
+                            and callable(getattr(agent, "rotate_api_key", None))
+                            and bool(agent.rotate_api_key(fresh_key))
+                        )
+                        if rotated_key:
+                            next_model: str | None = agent._current_model_name
+                        else:
+                            next_model = agent._advance_model_chain(
+                                error=e, estimated_tokens=est_prompt_tokens
+                            )
+                            if next_model is None:
+                                results.clear()
+                                emitted_texts.clear()
+                                break
+                        err_s = str(e).lower()
+                        quota_type = rate_details.get("quota_type")
+                        is_tpm = (
+                            quota_type == "TPM"
+                            or "token" in err_s
+                            or "tpm" in err_s
+                            or "token_count" in err_s
+                        )
+                        is_instant_failover = (
+                            rotated_key
+                            or (next_model != model_before)
+                            or "503" in err_s
+                            or "unavailable" in err_s
+                            or "high demand" in err_s
+                            or is_tpm
+                        )
+                        parsed_retry = rate_details.get("retry_after_seconds")
+                        if is_instant_failover:
+                            retry_delay = 0.5
+                        elif parsed_retry is not None and parsed_retry > 0:
+                            retry_delay = min(float(parsed_retry) + 0.5, 65.0)
+                        else:
+                            retry_delay = min(2.0 * (attempt + 1), 15.0)
+                        logger.warning(
+                            "Transient error on attempt %d/%d (trace: %s): %s. Active model failover -> %s (delay: %.1fs)",
+                            attempt + 1,
+                            _MAX_RETRIES,
+                            trace_id[-4:],
+                            e,
+                            agent._current_model_name,
+                            retry_delay,
+                            extra={
+                                "json_fields": {
+                                    "event_type": "transient_model_error",
+                                    "attempt": attempt + 1,
+                                    "max_retries": _MAX_RETRIES,
+                                    "trace_id": trace_id,
+                                    "error": str(e),
+                                    "failover_model": agent._current_model_name,
+                                    "retry_delay": retry_delay,
+                                }
+                            },
+                        )
+                        results.clear()
+                        emitted_texts.clear()
+                        if retry_delay > 0:
+                            await asyncio.sleep(retry_delay)
+                        continue
+
+                    results.clear()
+                    emitted_texts.clear()
+                    break
+                else:
+                    logger.debug(
+                        "Non-transient error: aborting retries (trace: %s)",
+                        trace_id[-4:],
                     )
-                )
-                return
+                    logger.exception(
+                        "ADK agent run failed (trace: %s)",
+                        trace_id[-4:],
+                    )
+                    if _has_meaningful_writeback(results):
+                        logger.warning(
+                            "Non-transient error occurred after meaningful writeback (trace: %s); "
+                            "suppressing re-raise to prevent duplicate writebacks: %s",
+                            trace_id[-4:],
+                            e,
+                        )
+                        post_writeback_error = True
+                        return
+                    fatal_error = e
+                    results.clear()
+                    emitted_texts.clear()
+                    break
+
+        if fatal_error is not None:
+            raise fatal_error
 
         if last_error and _is_transient_error(last_error):
             logger.debug(
@@ -1238,6 +1315,9 @@ def execute_agent_event(
                 _MAX_RETRIES,
                 trace_id[-4:],
             )
+            rate_limited = True
+            results.clear()
+            emitted_texts.clear()
             if pr_number and head_sha:
                 rate_details = extract_rate_limit_details(last_error)
                 retry_seconds = rate_details.get("retry_after_seconds")
@@ -1257,6 +1337,8 @@ def execute_agent_event(
             )
 
     def _finalize_results() -> None:
+        if rate_limited or fatal_error is not None or post_writeback_error or short_circuited:
+            return
         review_submission_tools = {"review", "submit_initial_review", "submit_sync_review"}
         has_review_action = any(r.tool in review_submission_tools and r.success for r in results)
 
@@ -1283,12 +1365,7 @@ def execute_agent_event(
         if (
             policy.mode == Mode.FORMAL_AUDIT or is_comment_reconciliation
         ) and not has_review_action:
-            single_turn_enabled = os.environ.get("ENABLE_SINGLE_TURN_REVIEW", "1") == "1" and (
-                final_session.state.get("single_turn_review", True)
-                if final_session and hasattr(final_session, "state")
-                else True
-            )
-            if is_code_audit and not has_investigated and not single_turn_enabled:
+            if is_code_audit and not has_investigated:
                 logger.warning(
                     "⚠️ [Investigation Gate] Code audit completed without any investigative tool calls (%s); suppressing ungrounded review writeback.",
                     trace_id[-4:],

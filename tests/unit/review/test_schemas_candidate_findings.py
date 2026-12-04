@@ -229,6 +229,43 @@ def test_bounded_security_fields_issue_item() -> None:
     assert "B" * 161 not in item2.description
 
 
+def test_review_schema_places_audit_notes_and_findings_before_verdict() -> None:
+    """file_audit_notes and issue lists must precede verdict and summary in JSON schema order."""
+    for model_cls in (CodeReviewResponse, SyncReviewResponse):
+        keys = list(model_cls.model_json_schema()["properties"].keys())
+        assert keys[0] == "file_audit_notes"
+        assert keys.index("file_audit_notes") < keys.index("verdict")
+        assert keys.index("critical_issues") < keys.index("verdict")
+        assert keys.index("minor_suggestions") < keys.index("verdict")
+        summary_key = "executive_summary" if model_cls is CodeReviewResponse else "summary"
+        assert keys.index("verdict") < keys.index(summary_key)
+
+
+def test_file_audit_notes_alias_and_dict_coercion() -> None:
+    """Both CodeReviewResponse and SyncReviewResponse coerce string/dict audit walkthrough entries."""
+    cr = CodeReviewResponse.model_validate(
+        {
+            "file_audit_notes": [
+                "src/a.py: verified error branches",
+                {"path": "src/b.py", "notes": "checked callers via search_files"},
+            ],
+            "files_examined": [],
+        }
+    )
+    assert cr.file_audit_notes == [
+        "src/a.py: verified error branches",
+        "src/b.py: checked callers via search_files",
+    ]
+    sr = SyncReviewResponse.model_validate(
+        {
+            "files_examined": [
+                {"file": "tests/test_a.py", "checks": "verified boundary assertions"}
+            ],
+        }
+    )
+    assert sr.file_audit_notes == ["tests/test_a.py: verified boundary assertions"]
+
+
 def test_bounded_security_fields_candidate_finding() -> None:
     """Verify CandidateFinding title and description enforce bounded security limits."""
     oversized = "x " * 400  # 800 chars

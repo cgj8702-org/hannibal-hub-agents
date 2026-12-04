@@ -339,13 +339,14 @@ def calculate_strict_verdict(review: CodeReviewResponse) -> str:
 
     if getattr(review, "verdict", None) == "REQUEST_CHANGES":
         return "REQUEST_CHANGES"
-    if getattr(review, "verdict", None) == "COMMENT":
+
+    if len(getattr(review, "minor_suggestions", []) or []) > 0:
         return "COMMENT"
 
-    # When verdict is None (unspecified), warnings or unverified claims demote to COMMENT
-    if getattr(review, "verdict", None) is None and (
-        has_unverified_or_warning or bool(getattr(review, "unverified_claims", None))
-    ):
+    if has_unverified_or_warning or bool(getattr(review, "unverified_claims", None)):
+        return "COMMENT"
+
+    if getattr(review, "verdict", None) == "COMMENT":
         return "COMMENT"
 
     return "APPROVE"
@@ -395,20 +396,19 @@ def calculate_sync_verdict(review: SyncReviewResponse) -> str:
     if getattr(review, "verdict", None) == "REQUEST_CHANGES":
         return "REQUEST_CHANGES"
 
-    # If ANY prior item is unresolved, verdict CANNOT be APPROVE: it MUST be COMMENT!
-    if unresolved_non_critical:
-        logger.info(
-            "Sync verdict: COMMENT (%d unresolved non-critical items cannot approve)",
-            len(unresolved_non_critical),
-        )
-        return "COMMENT"
-
-    if getattr(review, "verdict", None) == "COMMENT":
-        return "COMMENT"
-
-    if getattr(review, "verdict", None) is None and (
-        has_unverified_or_warning or bool(getattr(review, "unverified_claims", None))
+    # Unresolved non-critical items, new minor suggestions, warnings, or unverified claims strictly block APPROVE.
+    if (
+        unresolved_non_critical
+        or len(getattr(review, "minor_suggestions", []) or []) > 0
+        or has_unverified_or_warning
+        or bool(getattr(review, "unverified_claims", None))
+        or getattr(review, "verdict", None) == "COMMENT"
     ):
+        if unresolved_non_critical:
+            logger.info(
+                "Sync verdict: COMMENT (%d unresolved non-critical items cannot approve)",
+                len(unresolved_non_critical),
+            )
         return "COMMENT"
 
     return "APPROVE"

@@ -7,6 +7,8 @@ import datetime
 import logging
 import os
 import threading
+import time
+import uuid
 from typing import Any
 
 from webhook_agent.constants import DEFAULT_FIRESTORE_PROJECT
@@ -31,6 +33,39 @@ def _safe_doc_id(repo: str, pr_number: int, head_sha: str) -> str:
 
 MAX_CHECKPOINT_DIFF_BYTES = 400 * 1024  # 400 KiB max for PR diff
 MAX_CHECKPOINT_DOSSIER_BYTES = 500 * 1024  # 500 KiB max for precompiled dossier
+DEFAULT_MAX_LOCAL_CACHE_ENTRIES = 256
+
+
+def _normalize_utc_datetime(value: Any, fallback_ts: Any = None) -> datetime.datetime | None:
+    """Normalize a datetime, ISO string, or unix timestamp into a UTC-aware datetime."""
+    if isinstance(value, datetime.datetime):
+        return (
+            value.replace(tzinfo=datetime.UTC)
+            if value.tzinfo is None
+            else value.astimezone(datetime.UTC)
+        )
+    if isinstance(value, str):
+        with contextlib.suppress(ValueError, TypeError):
+            parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return (
+                parsed.replace(tzinfo=datetime.UTC)
+                if parsed.tzinfo is None
+                else parsed.astimezone(datetime.UTC)
+            )
+    if fallback_ts is not None:
+        with contextlib.suppress(TypeError, ValueError, OSError, OverflowError):
+            return datetime.datetime.fromtimestamp(float(fallback_ts), tz=datetime.UTC)
+    return None
+
+
+def _parse_event_name_and_action(canonical: str) -> tuple[str, str]:
+    """Derive GitHub webhook ``(event_name, action)`` from a canonical event string."""
+    if canonical == "pull_request_review_requested":
+        return ("pull_request", "review_requested")
+    if "." in canonical:
+        event_name, action = canonical.split(".", 1)
+        return (event_name, action)
+    return (canonical or "pull_request", "")
 
 
 def _guard_payload_size(text: str, max_bytes: int, label: str) -> str:
@@ -55,14 +90,38 @@ class ReviewCheckpointManager:
     """
 
     def __init__(
-        self, collection_name: str = "review_checkpoints", sliding_ttl_days: int = 14
+        self,
+        collection_name: str = "review_checkpoints",
+        sliding_ttl_days: int = 14,
+        max_local_cache: int = DEFAULT_MAX_LOCAL_CACHE_ENTRIES,
     ) -> None:
         self.collection_name = collection_name
         self.sliding_ttl_days = sliding_ttl_days
+        self._max_local_cache = max(1, max_local_cache)
         self._db: Any = None
         self._initialized = False
         self._local_cache: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
+
+    def _prune_local_cache_locked(self, now_ts: float) -> None:
+        """Evict expired entries and enforce ``_max_local_cache`` while holding ``self._lock``."""
+        expired_keys = [
+            key
+            for key, entry in self._local_cache.items()
+            if float(entry.get("expire_at_ts", 0)) <= now_ts
+        ]
+        for key in expired_keys:
+            del self._local_cache[key]
+        overflow = len(self._local_cache) - self._max_local_cache
+        if overflow > 0:
+            for key in list(self._local_cache.keys())[:overflow]:
+                del self._local_cache[key]
+
+    def _upsert_local_cache_locked(self, doc_id: str, entry: dict[str, Any], now_ts: float) -> None:
+        """Insert/refresh a cache entry (LRU order) and prune expired/excess entries."""
+        self._local_cache.pop(doc_id, None)
+        self._local_cache[doc_id] = entry
+        self._prune_local_cache_locked(now_ts)
 
     def _get_db(self) -> Any | None:
         if not self._initialized:
@@ -106,20 +165,26 @@ class ReviewCheckpointManager:
                 if doc.exists:
                     data = doc.to_dict() or {}
                     now = datetime.datetime.now(datetime.UTC)
-                    expire_at = data.get("expire_at")
-                    if expire_at and isinstance(expire_at, datetime.datetime) and expire_at < now:
+                    expire_at = _normalize_utc_datetime(
+                        data.get("expire_at"), fallback_ts=data.get("expire_at_ts")
+                    )
+                    if expire_at is not None and expire_at < now:
                         logger.debug("Checkpoint %s expired; ignoring", doc_id)
+                        with self._lock:
+                            self._local_cache.pop(doc_id, None)
                         return None
                     return data
             except Exception as exc:
                 logger.debug("Checkpoint %s using local fallback (Firestore: %s)", doc_id, exc)
 
         with self._lock:
+            now_ts = datetime.datetime.now(datetime.UTC).timestamp()
+            self._prune_local_cache_locked(now_ts)
             local = self._local_cache.get(doc_id)
             if local:
-                now_ts = datetime.datetime.now(datetime.UTC).timestamp()
-                if local.get("expire_at_ts", 0) > now_ts:
-                    return dict(local)
+                self._local_cache.pop(doc_id, None)
+                self._local_cache[doc_id] = local
+                return dict(local)
         return None
 
     def get_resumable(self, repo: str, pr_number: int, head_sha: str) -> dict[str, Any] | None:
@@ -138,28 +203,10 @@ class ReviewCheckpointManager:
             return None
 
         now = datetime.datetime.now(datetime.UTC)
-        resume_after = checkpoint.get("resume_after")
-        resume_after_ts = checkpoint.get("resume_after_ts")
-
-        target_resume: datetime.datetime | None = None
-        if isinstance(resume_after, datetime.datetime):
-            if resume_after.tzinfo is None:
-                target_resume = resume_after.replace(tzinfo=datetime.UTC)
-            else:
-                target_resume = resume_after
-        elif isinstance(resume_after, str):
-            with contextlib.suppress(Exception):
-                dt = datetime.datetime.fromisoformat(resume_after)
-                if dt.tzinfo is None:
-                    target_resume = dt.replace(tzinfo=datetime.UTC)
-                else:
-                    target_resume = dt
-
-        if target_resume is None and resume_after_ts is not None:
-            with contextlib.suppress(Exception):
-                target_resume = datetime.datetime.fromtimestamp(
-                    float(resume_after_ts), tz=datetime.UTC
-                )
+        target_resume = _normalize_utc_datetime(
+            checkpoint.get("resume_after"),
+            fallback_ts=checkpoint.get("resume_after_ts"),
+        )
 
         doc_id = _safe_doc_id(repo, pr_number, head_sha)
         if target_resume is not None and now < target_resume:
@@ -193,23 +240,15 @@ class ReviewCheckpointManager:
                 )
                 for doc in query.stream():
                     data = doc.to_dict() or {}
-                    expire_at = data.get("expire_at")
-                    if expire_at and isinstance(expire_at, datetime.datetime) and expire_at < now:
+                    expire_at = _normalize_utc_datetime(
+                        data.get("expire_at"), fallback_ts=data.get("expire_at_ts")
+                    )
+                    if expire_at is not None and expire_at < now:
                         continue
-                    res_after = data.get("resume_after")
-                    if isinstance(res_after, datetime.datetime):
-                        if res_after.tzinfo is None:
-                            res_after = res_after.replace(tzinfo=datetime.UTC)
-                        if now >= res_after:
-                            resumable_docs.append(data)
-                    elif isinstance(res_after, str):
-                        with contextlib.suppress(Exception):
-                            dt = datetime.datetime.fromisoformat(res_after)
-                            if dt.tzinfo is None:
-                                dt = dt.replace(tzinfo=datetime.UTC)
-                            if now >= dt:
-                                resumable_docs.append(data)
-                    else:
+                    res_after = _normalize_utc_datetime(
+                        data.get("resume_after"), fallback_ts=data.get("resume_after_ts")
+                    )
+                    if res_after is None or now >= res_after:
                         resumable_docs.append(data)
                 return resumable_docs
             except Exception as exc:
@@ -217,12 +256,14 @@ class ReviewCheckpointManager:
 
         with self._lock:
             now_ts = now.timestamp()
+            self._prune_local_cache_locked(now_ts)
             for entry in self._local_cache.values():
                 if entry.get("status") == "rate_limited":
-                    if entry.get("expire_at_ts", 0) > now_ts:
-                        resume_after_ts = entry.get("resume_after_ts")
-                        if resume_after_ts is None or now_ts >= float(resume_after_ts):
-                            resumable_docs.append(dict(entry))
+                    res_after = _normalize_utc_datetime(
+                        entry.get("resume_after"), fallback_ts=entry.get("resume_after_ts")
+                    )
+                    if res_after is None or now >= res_after:
+                        resumable_docs.append(dict(entry))
 
         return resumable_docs
 
@@ -247,7 +288,9 @@ class ReviewCheckpointManager:
         """Save or update a checkpoint with fresh 14-day sliding TTL and payload size guards."""
         doc_id = _safe_doc_id(repo, pr_number, head_sha)
         now = datetime.datetime.now(datetime.UTC)
+        now_ts = now.timestamp()
         expire_at = now + datetime.timedelta(days=self.sliding_ttl_days)
+        normalized_resume_after = _normalize_utc_datetime(resume_after)
 
         # Apply document size guard for Firestore 1 MiB limit
         safe_dossier = _guard_payload_size(
@@ -283,20 +326,20 @@ class ReviewCheckpointManager:
             "comment_body": comment_body or "",
             "installation_id": installation_id,
         }
-        if resume_after is not None:
-            payload["resume_after"] = resume_after
+        if normalized_resume_after is not None:
+            payload["resume_after"] = normalized_resume_after
 
-        # Update local memory
+        # Update bounded local cache
         with self._lock:
             local_entry = dict(payload)
             local_entry["expire_at_ts"] = expire_at.timestamp()
-            if resume_after is not None:
-                local_entry["resume_after_ts"] = resume_after.timestamp()
+            if normalized_resume_after is not None:
+                local_entry["resume_after_ts"] = normalized_resume_after.timestamp()
             elif existing and "resume_after_ts" in existing:
                 local_entry["resume_after_ts"] = existing["resume_after_ts"]
                 local_entry["resume_after"] = existing.get("resume_after")
             local_entry["attempts"] = (existing.get("attempts", 0) + 1) if existing else 1
-            self._local_cache[doc_id] = local_entry
+            self._upsert_local_cache_locked(doc_id, local_entry, now_ts)
 
         db = self._get_db()
         if db is not None:
@@ -339,9 +382,8 @@ class ReviewCheckpointManager:
                     )
                 return True
             except Exception as exc:
-                logger.debug(
-                    "Checkpoint %s using local fallback on save (Firestore: %s)", doc_id, exc
-                )
+                logger.warning("Checkpoint %s Firestore save failed: %s", doc_id, exc)
+                return False
 
         return True
 
@@ -356,6 +398,7 @@ class ReviewCheckpointManager:
         """Mark checkpoint as paused due to rate limits with resume_after timestamp and updated sliding TTL."""
         doc_id = _safe_doc_id(repo, pr_number, head_sha)
         now = datetime.datetime.now(datetime.UTC)
+        now_ts = now.timestamp()
         expire_at = now + datetime.timedelta(days=self.sliding_ttl_days)
 
         backoff_seconds = (
@@ -366,12 +409,20 @@ class ReviewCheckpointManager:
         resume_after = now + datetime.timedelta(seconds=backoff_seconds)
 
         with self._lock:
-            if doc_id in self._local_cache:
-                self._local_cache[doc_id]["status"] = "rate_limited"
-                self._local_cache[doc_id]["last_error"] = error_message
-                self._local_cache[doc_id]["expire_at_ts"] = expire_at.timestamp()
-                self._local_cache[doc_id]["resume_after_ts"] = resume_after.timestamp()
-                self._local_cache[doc_id]["resume_after"] = resume_after
+            entry = dict(self._local_cache.get(doc_id) or {})
+            if not entry:
+                entry = {
+                    "repo": repo,
+                    "pr_number": pr_number,
+                    "head_sha": head_sha,
+                }
+            entry["status"] = "rate_limited"
+            entry["last_error"] = error_message
+            entry["expire_at"] = expire_at
+            entry["expire_at_ts"] = expire_at.timestamp()
+            entry["resume_after_ts"] = resume_after.timestamp()
+            entry["resume_after"] = resume_after
+            self._upsert_local_cache_locked(doc_id, entry, now_ts)
 
         db = self._get_db()
         if db is not None:
@@ -399,17 +450,32 @@ class ReviewCheckpointManager:
                 )
                 return True
             except Exception as exc:
-                logger.debug(
-                    "Checkpoint %s rate_limit using local fallback (Firestore: %s)", doc_id, exc
+                logger.warning(
+                    "Checkpoint %s Firestore mark_rate_limited failed: %s",
+                    doc_id,
+                    exc,
                 )
+                return False
         return True
 
     def mark_completed(self, repo: str, pr_number: int, head_sha: str) -> bool:
         """Mark review as successfully completed for this commit SHA."""
         doc_id = _safe_doc_id(repo, pr_number, head_sha)
+        now = datetime.datetime.now(datetime.UTC)
+        now_ts = now.timestamp()
+        expire_at = now + datetime.timedelta(days=self.sliding_ttl_days)
         with self._lock:
-            if doc_id in self._local_cache:
-                self._local_cache[doc_id]["status"] = "completed"
+            entry = dict(self._local_cache.get(doc_id) or {})
+            if not entry:
+                entry = {
+                    "repo": repo,
+                    "pr_number": pr_number,
+                    "head_sha": head_sha,
+                }
+            entry["status"] = "completed"
+            entry["expire_at"] = expire_at
+            entry["expire_at_ts"] = expire_at.timestamp()
+            self._upsert_local_cache_locked(doc_id, entry, now_ts)
 
         db = self._get_db()
         if db is not None:
@@ -417,7 +483,7 @@ class ReviewCheckpointManager:
                 timestamp_val = (
                     firestore.SERVER_TIMESTAMP
                     if (_HAS_FIRESTORE and firestore is not None)
-                    else datetime.datetime.now(datetime.UTC).isoformat()
+                    else now.isoformat()
                 )
                 db.collection(self.collection_name).document(doc_id).set(
                     {
@@ -429,9 +495,12 @@ class ReviewCheckpointManager:
                 logger.info("✅ Checkpoint marked completed for %s", doc_id)
                 return True
             except Exception as exc:
-                logger.debug(
-                    "Checkpoint %s completion using local fallback (Firestore: %s)", doc_id, exc
+                logger.warning(
+                    "Checkpoint %s Firestore mark_completed failed: %s",
+                    doc_id,
+                    exc,
                 )
+                return False
         return True
 
 
@@ -446,15 +515,22 @@ def build_resume_payload(checkpoint: dict[str, Any]) -> dict[str, Any]:
     delivery_id = str(checkpoint.get("delivery_id") or "chk")
     sender = str(checkpoint.get("sender") or "developer")
     canonical = str(checkpoint.get("canonical") or "pull_request.synchronize")
+    event_name, action = _parse_event_name_and_action(canonical)
     comment_body = str(checkpoint.get("comment_body") or "")
     installation_id = checkpoint.get("installation_id") or 0
+    attempts = checkpoint.get("attempts")
+    attempt_tag = f"a{attempts}" if attempts is not None else "a0"
+    resume_delivery_id = (
+        f"resume-{delivery_id}-{attempt_tag}-{time.time_ns()}-{uuid.uuid4().hex[:6]}"
+    )
 
     return {
         "canonical": canonical,
-        "delivery_id": f"resume-{delivery_id}",
-        "event_name": "pull_request",
-        "action": "synchronize",
+        "delivery_id": resume_delivery_id,
+        "event_name": event_name,
+        "action": action,
         "sender": {"login": sender, "type": "User"},
+        "installation_id": installation_id,
         "installation": {"id": installation_id},
         "repository": {"full_name": repo},
         "raw_payload": {

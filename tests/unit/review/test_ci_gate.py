@@ -194,8 +194,8 @@ def processor(monkeypatch: pytest.MonkeyPatch) -> WebhookProcessor:
     monkeypatch.setenv("DRY_RUN", "1")  # skip network prefetch / reactions
     clear_reconciliation_cache()
     proc = WebhookProcessor()
-    proc._agent_core = MagicMock()
-    proc._agent_core.run.return_value = []
+    proc._webhook_agent = MagicMock()
+    proc._webhook_agent.plan_and_execute.return_value = []
     yield proc
     clear_reconciliation_cache()
 
@@ -240,7 +240,7 @@ def _suite_event(conclusion: str = "success", delivery: str = "c-1") -> dict[str
 def test_review_waits_while_ci_is_running(processor: WebhookProcessor) -> None:
     processor._gh = _gh([_run("in_progress", None)])
     processor.process_event(_pr_event())
-    processor._agent_core.run.assert_not_called()
+    processor._webhook_agent.plan_and_execute.assert_not_called()
     # A deferred event must not burn the dedup claim, or the later review would be dropped.
     assert not is_reconciliation_claimed(build_reconciliation_cache_key(REPO, 7, SHA))
 
@@ -249,14 +249,14 @@ def test_review_skipped_when_ci_failed(processor: WebhookProcessor) -> None:
     """Failed CI blocks review — skip silently. A new push or green re-run re-evaluates."""
     processor._gh = _gh([_run(conclusion="failure")])
     processor.process_event(_pr_event())
-    processor._agent_core.run.assert_not_called()
+    processor._webhook_agent.plan_and_execute.assert_not_called()
 
 
 @pytest.mark.parametrize("action", ["opened", "synchronize", "reopened", "ready_for_review"])
 def test_review_runs_when_ci_is_green(processor: WebhookProcessor, action: str) -> None:
     processor._gh = _gh([_run()])
     processor.process_event(_pr_event(action))
-    processor._agent_core.run.assert_called_once()
+    processor._webhook_agent.plan_and_execute.assert_called_once()
 
 
 def test_gate_can_be_switched_off(
@@ -265,7 +265,7 @@ def test_gate_can_be_switched_off(
     monkeypatch.setenv("REVIEW_WAIT_FOR_CI", "0")
     processor._gh = _gh([_run("in_progress", None)])
     processor.process_event(_pr_event())
-    processor._agent_core.run.assert_called_once()
+    processor._webhook_agent.plan_and_execute.assert_called_once()
 
 
 def test_manual_review_comment_ignores_ci(processor: WebhookProcessor) -> None:
@@ -284,7 +284,7 @@ def test_manual_review_comment_ignores_ci(processor: WebhookProcessor) -> None:
             },
         }
     )
-    processor._agent_core.run.assert_called_once()
+    processor._webhook_agent.plan_and_execute.assert_called_once()
 
 
 def _comment_event(body: str = "", head_sha: str = SHA) -> dict[str, Any]:
@@ -309,21 +309,21 @@ def test_comment_without_slash_defers_when_ci_pending(processor: WebhookProcesso
     """Comment on a PR with pending CI should be deferred, not reviewed."""
     processor._gh = _gh([_run("in_progress", None)])
     processor.process_event(_comment_event(body="looks good"))
-    processor._agent_core.run.assert_not_called()
+    processor._webhook_agent.plan_and_execute.assert_not_called()
 
 
 def test_comment_with_slash_proceeds_when_ci_pending(processor: WebhookProcessor) -> None:
     """``/review`` comment bypasses the CI gate even when CI is pending."""
     processor._gh = _gh([_run("in_progress", None)])
     processor.process_event(_comment_event(body="/review"))
-    processor._agent_core.run.assert_called_once()
+    processor._webhook_agent.plan_and_execute.assert_called_once()
 
 
 def test_comment_with_green_ci_proceeds(processor: WebhookProcessor) -> None:
     """Comment on a PR with green CI proceeds to review."""
     processor._gh = _gh([_run()])
     processor.process_event(_comment_event(body="looks good"))
-    processor._agent_core.run.assert_called_once()
+    processor._webhook_agent.plan_and_execute.assert_called_once()
 
 
 def test_ci_completion_events_are_not_dropped_as_bot_noise(processor: WebhookProcessor) -> None:
@@ -349,8 +349,8 @@ def test_green_ci_starts_the_held_back_review(processor: WebhookProcessor) -> No
     gh.get_repo.return_value.get_pull.return_value = _pr()
     processor._gh = gh
     processor.process_event(_suite_event())
-    processor._agent_core.run.assert_called_once()
-    started = processor._agent_core.run.call_args.args[0]
+    processor._webhook_agent.plan_and_execute.assert_called_once()
+    started = processor._webhook_agent.plan_and_execute.call_args.kwargs["event_data"]
     assert started["canonical"] == "pull_request.opened"
 
 
@@ -359,7 +359,7 @@ def test_followup_review_uses_last_reviewed_commit_as_base(processor: WebhookPro
     gh.get_repo.return_value.get_pull.return_value = _pr([_bot_review(OLD_SHA)])
     processor._gh = gh
     processor.process_event(_suite_event())
-    started = processor._agent_core.run.call_args.args[0]
+    started = processor._webhook_agent.plan_and_execute.call_args.kwargs["event_data"]
     assert started["canonical"] == "pull_request.synchronize"
     assert started["raw_payload"]["before"] == OLD_SHA
 
@@ -370,14 +370,14 @@ def test_ci_still_running_elsewhere_does_not_review(processor: WebhookProcessor)
     gh.get_repo.return_value.get_pull.return_value = _pr()
     processor._gh = gh
     processor.process_event(_suite_event())
-    processor._agent_core.run.assert_not_called()
+    processor._webhook_agent.plan_and_execute.assert_not_called()
 
 
 def test_failed_suite_never_reviews_and_never_queries_github(processor: WebhookProcessor) -> None:
     gh = _gh([_run()])
     processor._gh = gh
     processor.process_event(_suite_event(conclusion="failure"))
-    processor._agent_core.run.assert_not_called()
+    processor._webhook_agent.plan_and_execute.assert_not_called()
     gh.get_repo.assert_not_called()
 
 
@@ -386,7 +386,7 @@ def test_stale_commit_is_not_reviewed(processor: WebhookProcessor) -> None:
     gh.get_repo.return_value.get_pull.return_value = _pr(head_sha=OLD_SHA)  # newer push exists
     processor._gh = gh
     processor.process_event(_suite_event())
-    processor._agent_core.run.assert_not_called()
+    processor._webhook_agent.plan_and_execute.assert_not_called()
 
 
 def test_closed_pr_is_not_reviewed(processor: WebhookProcessor) -> None:
@@ -394,7 +394,7 @@ def test_closed_pr_is_not_reviewed(processor: WebhookProcessor) -> None:
     gh.get_repo.return_value.get_pull.return_value = _pr(state="closed")
     processor._gh = gh
     processor.process_event(_suite_event())
-    processor._agent_core.run.assert_not_called()
+    processor._webhook_agent.plan_and_execute.assert_not_called()
 
 
 def test_already_reviewed_commit_is_not_reviewed_again(processor: WebhookProcessor) -> None:
@@ -402,7 +402,7 @@ def test_already_reviewed_commit_is_not_reviewed_again(processor: WebhookProcess
     gh.get_repo.return_value.get_pull.return_value = _pr([_bot_review(SHA)])
     processor._gh = gh
     processor.process_event(_suite_event())
-    processor._agent_core.run.assert_not_called()
+    processor._webhook_agent.plan_and_execute.assert_not_called()
 
 
 def test_direct_pr_event_skips_when_already_reviewed(processor: WebhookProcessor) -> None:
@@ -410,7 +410,7 @@ def test_direct_pr_event_skips_when_already_reviewed(processor: WebhookProcessor
     gh.get_repo.return_value.get_pull.return_value = _pr([_bot_review(SHA)])
     processor._gh = gh
     processor.process_event(_pr_event("opened"))
-    processor._agent_core.run.assert_not_called()
+    processor._webhook_agent.plan_and_execute.assert_not_called()
 
 
 def test_automatic_reviews_disabled_by_default_skips_pr_and_suite(
@@ -420,13 +420,13 @@ def test_automatic_reviews_disabled_by_default_skips_pr_and_suite(
     monkeypatch.setenv("DRY_RUN", "1")
     clear_reconciliation_cache()
     proc = WebhookProcessor()
-    proc._agent_core = MagicMock()
+    proc._webhook_agent = MagicMock()
     proc._gh = _gh([_run()])
 
     # PR lifecycle event is skipped silently
     proc.process_event(_pr_event("opened"))
-    proc._agent_core.run.assert_not_called()
+    proc._webhook_agent.plan_and_execute.assert_not_called()
 
     # check_suite.completed event is skipped silently
     proc.process_event(_suite_event())
-    proc._agent_core.run.assert_not_called()
+    proc._webhook_agent.plan_and_execute.assert_not_called()

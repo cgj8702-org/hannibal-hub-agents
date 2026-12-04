@@ -248,3 +248,58 @@ def test_sync_verdict_unverified_claims_demotes_unspecified_verdict_to_comment()
         unverified_claims=["Unverified claim in update"],
     )
     assert calculate_sync_verdict(sync_resp) == "COMMENT"
+
+
+def test_explicit_approve_strictly_clamped_to_comment_on_warnings_minor_or_unverified() -> None:
+    """Explicit LLM APPROVE cannot override minor_suggestions, unverified_claims, or WARN/UNKNOWN/ERROR."""
+    minor = [IssueItem(path="src/a.py", line=5, description="Missing empty-input guard")]
+
+    # 1. CodeReviewResponse minor_suggestions blocks explicit APPROVE
+    cr_minor = CodeReviewResponse(
+        executive_summary="Looks fine.",
+        verdict="APPROVE",
+        scorecard=[ScorecardItem(dimension="Logic & Boundaries", status="PASS", notes="Clean")],
+        minor_suggestions=minor,
+    )
+    assert calculate_strict_verdict(cr_minor) == "COMMENT"
+
+    # 2. CodeReviewResponse WARN/UNKNOWN/ERROR blocks explicit APPROVE
+    for status in ("WARN", "UNKNOWN", "ERROR"):
+        cr_warn = CodeReviewResponse(
+            executive_summary="Looks fine.",
+            verdict="APPROVE",
+            scorecard=[ScorecardItem(dimension="Contract Integrity", status=status, notes="Check")],
+        )
+        assert calculate_strict_verdict(cr_warn) == "COMMENT"
+
+    # 3. CodeReviewResponse unverified_claims blocks explicit APPROVE
+    cr_unverified = CodeReviewResponse(
+        executive_summary="Looks fine.",
+        verdict="APPROVE",
+        scorecard=[ScorecardItem(dimension="Logic & Boundaries", status="PASS", notes="Clean")],
+        unverified_claims=["src/a.py: Unverified assumption"],
+    )
+    assert calculate_strict_verdict(cr_unverified) == "COMMENT"
+
+    # 4. SyncReviewResponse blocks explicit APPROVE on all three conditions too
+    sr_minor = SyncReviewResponse(
+        summary="Update.",
+        verdict="APPROVE",
+        minor_suggestions=minor,
+    )
+    assert calculate_sync_verdict(sr_minor) == "COMMENT"
+
+    for status in ("WARN", "UNKNOWN", "ERROR"):
+        sr_warn = SyncReviewResponse(
+            summary="Update.",
+            verdict="APPROVE",
+            scorecard=[ScorecardItem(dimension="Contract Integrity", status=status, notes="Check")],
+        )
+        assert calculate_sync_verdict(sr_warn) == "COMMENT"
+
+    sr_unverified = SyncReviewResponse(
+        summary="Update.",
+        verdict="APPROVE",
+        unverified_claims=["src/a.py: Unverified assumption"],
+    )
+    assert calculate_sync_verdict(sr_unverified) == "COMMENT"

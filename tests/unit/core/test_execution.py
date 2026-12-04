@@ -546,8 +546,11 @@ def test_deterministic_session_state_contains_ast_flag() -> None:
     mock_agent._session_service = session_service
     created_session = MagicMock()
     created_session.state = {}
-    session_service.get_session = AsyncMock(side_effect=[None, created_session])
+    session_service.get_session = AsyncMock(
+        side_effect=[None, created_session, created_session, created_session]
+    )
     session_service.create_session = AsyncMock(return_value=created_session)
+    session_service.append_event = AsyncMock()
     session_service.user_state = {}
 
     part = MagicMock()
@@ -757,9 +760,9 @@ def test_agent_plugins_iteration_and_guardrail_budget() -> None:
     from webhook_agent.core.agent_definition import WebhookAgent
 
     agent = WebhookAgent(dry_run=True)
-    assert agent._iteration_budget_plugin.max_turns == 10
-    assert agent._iteration_budget_plugin.max_tool_calls == 25
-    assert agent._guardrails_plugin.no_progress_window == 4
+    assert agent._app.plugins[0].max_turns == 10
+    assert agent._app.plugins[0].max_tool_calls == 25
+    assert agent._app.plugins[1].no_progress_window == 4
 
 
 def test_second_sender_on_same_pr_shares_session_history() -> None:
@@ -2034,7 +2037,6 @@ async def test_execute_adk_runner_terminates_loop_when_typed_review_submitted() 
             results=results,
             emitted_texts=emitted_texts,
             is_code_audit=True,
-            single_turn_review=True,
         )
 
         assert calls == 1
@@ -2042,10 +2044,13 @@ async def test_execute_adk_runner_terminates_loop_when_typed_review_submitted() 
 
 
 @pytest.mark.anyio
-async def test_execute_adk_runner_single_turn_directs_review_submission_on_turn_2() -> None:
-    """When single_turn_review=True and turn 1 produces no review tool, turn 2 directs review submission."""
+async def test_execute_adk_runner_enforces_exploration_even_when_single_turn_env_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even when ENABLE_SINGLE_TURN_REVIEW=1 is set, Turn 1 text-only output triggers Mandatory Investigation Gate."""
     from google.genai import types as genai_types
 
+    monkeypatch.setenv("ENABLE_SINGLE_TURN_REVIEW", "1")
     calls = 0
     prompt_history: list[str] = []
 
@@ -2056,20 +2061,21 @@ async def test_execute_adk_runner_single_turn_directs_review_submission_on_turn_
             if new_message.parts:
                 prompt_history.append(new_message.parts[0].text or "")
             if calls == 1:
-                # Turn 1: model just outputs text without calling review tool
                 yield MagicMock(
                     usage_metadata=None,
                     get_function_responses=list,
                     content=MagicMock(parts=[MagicMock(text="Analyzing...", thought=False)]),
                 )
             elif calls == 2:
-                # Turn 2: model responds by submitting review
-                fn_resp = MagicMock()
-                fn_resp.name = "submit_initial_review"
-                fn_resp.response = {"status": "success"}
+                fn_read = MagicMock()
+                fn_read.name = "read_file"
+                fn_read.response = "code"
+                fn_rev = MagicMock()
+                fn_rev.name = "submit_initial_review"
+                fn_rev.response = {"status": "success"}
                 yield MagicMock(
                     usage_metadata=None,
-                    get_function_responses=lambda: [fn_resp],
+                    get_function_responses=lambda: [fn_read, fn_rev],
                     content=None,
                 )
 
@@ -2083,18 +2089,63 @@ async def test_execute_adk_runner_single_turn_directs_review_submission_on_turn_
         user_id="user1",
         session_id="sess1",
         user_message=user_msg,
-        trace_id="tr-test-single-turn-followup",
+        trace_id="tr-test-no-single-turn",
         results=results,
         emitted_texts=emitted_texts,
         is_code_audit=True,
-        single_turn_review=True,
     )
 
     assert calls == 2
-    assert any(
-        "Please finalize and submit your formal code review now" in p for p in prompt_history
-    )
+    assert any("Mandatory Investigation Gate:" in p for p in prompt_history)
     assert any(r.tool == "submit_initial_review" and r.success for r in results)
+
+
+def test_execute_agent_event_suppresses_ungrounded_writeback_when_single_turn_env_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_finalize_results suppresses deterministic review writeback for uninvestigated code audits regardless of env."""
+    monkeypatch.setenv("ENABLE_SINGLE_TURN_REVIEW", "1")
+    mock_agent = MagicMock()
+    mock_agent.dry_run = False
+    mock_agent._current_model_name = "gemini-3.5-flash"
+    mock_agent._derive_session_id.return_value = "session-no-single"
+    mock_agent._build_user_message.return_value = genai_types.Content(
+        parts=[genai_types.Part.from_text(text="Audit PR")]
+    )
+    mock_session = MagicMock()
+    mock_session.state = {"single_turn_review": True}
+    mock_agent._session_service.get_session = AsyncMock(return_value=mock_session)
+    mock_agent._session_service.create_session = AsyncMock()
+    mock_agent._session_service.append_event = AsyncMock()
+    mock_agent._session_service.user_state = {}
+
+    async def fake_execute(**kwargs: Any) -> None:
+        kwargs["emitted_texts"].append('{"executive_summary": "ok", "verdict": "APPROVE"}')
+
+    mock_ws = AsyncMock()
+    mock_ws.__aenter__.return_value = None
+    mock_ws.__aexit__.return_value = None
+
+    event_data = {
+        "canonical": "pull_request.opened",
+        "repository": {"full_name": "owner/repo"},
+        "sender": {"login": "human_dev"},
+        "raw_payload": {
+            "pull_request": {"number": 42, "head": {"sha": "a" * 40}},
+            "pr_diff": "diff --git a/src/app.py b/src/app.py\n+x = 1",
+            "changed_files": ["src/app.py"],
+            "diff_sha": "a" * 40,
+        },
+    }
+
+    with (
+        patch("webhook_agent.core.execution._execute_adk_runner", side_effect=fake_execute),
+        patch("webhook_agent.core.execution.pr_workspace", return_value=mock_ws),
+        patch("webhook_agent.core.execution._submit_deterministic_review") as mock_submit,
+    ):
+        execute_agent_event(mock_agent, event_data, MagicMock(), "trace-no-single")
+
+    mock_submit.assert_not_called()
 
 
 def test_execute_agent_event_skips_pr_workspace_on_pure_issue() -> None:
@@ -2105,8 +2156,13 @@ def test_execute_agent_event_skips_pr_workspace_on_pure_issue() -> None:
     mock_agent._build_user_message.return_value = genai_types.Content(
         parts=[genai_types.Part.from_text(text="Issue discussion")]
     )
-    mock_agent._session_service.get_session = AsyncMock(return_value=None)
-    mock_agent._session_service.create_session = AsyncMock()
+    created_session = MagicMock()
+    created_session.state = {}
+    mock_agent._session_service.get_session = AsyncMock(
+        side_effect=[None, created_session, created_session, created_session]
+    )
+    mock_agent._session_service.create_session = AsyncMock(return_value=created_session)
+    mock_agent._session_service.append_event = AsyncMock()
     mock_agent._session_service.user_state = {}
     mock_agent._current_model_name = "gemini-3.5-flash-lite"
     mock_agent._normalize_model_name = lambda x: x
@@ -2750,7 +2806,7 @@ def test_switch_model_rebuilds_workflow_and_app_nodes(monkeypatch: pytest.Monkey
         agent = WebhookAgent()
         initial_plugins = list(agent._app.plugins)
         initial_session_service = agent._session_service
-        assert agent._agent.graph.nodes[1].model.model == "gemini-3.1-flash-lite"
+        assert agent._agent.model.model == "gemini-3.1-flash-lite"
 
         # Seed a live session before switching models to prove Workflow/App/Runner
         # rebuilds preserve long-running session state without disruption.
@@ -2767,13 +2823,13 @@ def test_switch_model_rebuilds_workflow_and_app_nodes(monkeypatch: pytest.Monkey
 
         assert agent._current_model_name == "gemini-3.5-flash-lite"
         assert agent._code_auditor.model.model == "gemini-3.5-flash-lite"
-        assert agent._agent.graph.nodes[1].model.model == "gemini-3.5-flash-lite"
+        assert agent._agent.model.model == "gemini-3.5-flash-lite"
         assert agent._app.root_agent is agent._agent
-        assert agent._app.root_agent.graph.nodes[1].model.model == "gemini-3.5-flash-lite"
+        assert agent._app.root_agent.model.model == "gemini-3.5-flash-lite"
         assert agent._app.context_cache_config is not None
         assert len(agent._app.plugins) == len(initial_plugins)
-        assert agent._conversational_workflow.graph.nodes[1].model.model == "gemini-3.5-flash-lite"
-        assert agent._conversational_app.root_agent is agent._conversational_workflow
+        assert agent._conversational_agent.model.model == "gemini-3.5-flash-lite"
+        assert agent._conversational_app.root_agent is agent._conversational_agent
 
         # Verify session service identity and in-flight session state survive the rebuild intact
         assert agent._session_service is initial_session_service
@@ -2790,6 +2846,630 @@ def test_switch_model_rebuilds_workflow_and_app_nodes(monkeypatch: pytest.Monkey
 
         # Switching to a non-Gemini-3+ model must also disable context_cache_config
         agent._switch_model("gemma-4-31b-it")
-        assert agent._agent.graph.nodes[1].model.model == "gemma-4-31b-it"
+        assert agent._agent.model.model == "gemma-4-31b-it"
         assert agent._app.context_cache_config is None
         assert agent._conversational_app.context_cache_config is None
+
+
+def _make_mock_execution_agent() -> MagicMock:
+    """Create a minimal mock WebhookAgent with functional async session service doubles."""
+    mock_agent = MagicMock()
+    mock_agent.dry_run = False
+    mock_agent._app_name = "test_app"
+    mock_agent._derive_session_id.return_value = "owner/repo/42"
+    mock_agent._current_model_name = "gemini-3.5-flash-lite"
+    mock_agent._normalize_model_name.side_effect = lambda m: m
+    mock_agent._build_user_message.return_value = genai_types.Content(
+        parts=[genai_types.Part.from_text(text="Audit PR")]
+    )
+    mock_session = MagicMock()
+    mock_session.state = {}
+    mock_agent._session_service.get_session = AsyncMock(return_value=mock_session)
+    mock_agent._session_service.create_session = AsyncMock(return_value=mock_session)
+    mock_agent._session_service.append_event = AsyncMock()
+    mock_agent._session_service.user_state = {}
+    return mock_agent
+
+
+def _make_pr_audit_event() -> dict[str, Any]:
+    """Create a standard formal-audit PR event payload for control-flow tests."""
+    return {
+        "canonical": "pull_request.opened",
+        "repository": {"full_name": "owner/repo"},
+        "sender": {"login": "dev"},
+        "raw_payload": {
+            "pull_request": {"number": 42, "head": {"sha": "sha-abc"}},
+            "changed_files": ["src/app.py"],
+        },
+    }
+
+
+def test_rate_limit_exhaustion_clears_partial_results_and_never_marks_completed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Quota exhaustion sets rate_limited, clears partial results/texts, and skips mark_completed."""
+    monkeypatch.setattr("webhook_agent.core.execution._MAX_RETRIES", 1)
+    mock_agent = _make_mock_execution_agent()
+    mock_agent._advance_model_chain.return_value = None
+
+    async def _runner_partial_then_429(*args: Any, **kwargs: Any) -> None:
+        kwargs["results"].append(
+            ActionResult(tool="read_file", success=True, detail="tool executed: ok")
+        )
+        kwargs["emitted_texts"].append("Code Review\nVerdict: APPROVE")
+        raise Exception("429 Resource exhausted: please retry after 45s")
+
+    with (
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_rate_limited"
+        ) as mock_mark_rl,
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_completed"
+        ) as mock_mark_done,
+        patch("webhook_agent.core.execution._submit_formal_review") as mock_submit,
+        patch(
+            "webhook_agent.core.execution._execute_adk_runner",
+            side_effect=_runner_partial_then_429,
+        ),
+        patch("webhook_agent.core.execution._is_transient_error", return_value=True),
+        patch(
+            "webhook_agent.core.execution.extract_rate_limit_details",
+            return_value={"retry_after_seconds": 45.0},
+        ),
+    ):
+        results = execute_agent_event(
+            agent=mock_agent,
+            event_data=_make_pr_audit_event(),
+            gh_client=MagicMock(),
+            trace_id="trace-rl-no-complete",
+        )
+
+    mock_mark_rl.assert_called_once()
+    mock_mark_done.assert_not_called()
+    mock_submit.assert_not_called()
+    assert len(results) == 1
+    assert results[0].tool == "plan"
+    assert results[0].success is False
+    assert all(r.tool != "read_file" for r in results)
+
+
+def test_non_transient_error_breaks_immediately_skips_mark_completed_and_reraises() -> None:
+    """Non-transient errors must break immediately without spinning, skip mark_completed, and re-raise."""
+    mock_agent = _make_mock_execution_agent()
+    call_count = 0
+
+    async def _runner_fatal(*args: Any, **kwargs: Any) -> None:
+        nonlocal call_count
+        call_count += 1
+        kwargs["results"].append(
+            ActionResult(tool="read_file", success=True, detail="tool executed: ok")
+        )
+        kwargs["emitted_texts"].append("Code Review\nVerdict: COMMENT")
+        raise ValueError("Fatal non-transient schema error")
+
+    with (
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_rate_limited"
+        ) as mock_mark_rl,
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_completed"
+        ) as mock_mark_done,
+        patch("webhook_agent.core.execution._submit_formal_review") as mock_submit,
+        patch("webhook_agent.core.execution._execute_adk_runner", side_effect=_runner_fatal),
+        patch("webhook_agent.core.execution._is_transient_error", return_value=False),
+        patch("webhook_agent.core.execution.asyncio.sleep") as mock_sleep,
+        pytest.raises(ValueError, match="Fatal non-transient schema error"),
+    ):
+        execute_agent_event(
+            agent=mock_agent,
+            event_data=_make_pr_audit_event(),
+            gh_client=MagicMock(),
+            trace_id="trace-fatal-reraise",
+        )
+
+    assert call_count == 1
+    mock_agent._advance_model_chain.assert_not_called()
+    mock_sleep.assert_not_called()
+    mock_mark_rl.assert_not_called()
+    mock_mark_done.assert_not_called()
+    mock_submit.assert_not_called()
+
+
+def test_non_transient_error_after_writeback_does_not_reraise_or_retry() -> None:
+    """Non-transient error after a succeeded writeback suppresses re-raise to avoid duplicate reviews."""
+    mock_agent = _make_mock_execution_agent()
+    call_count = 0
+
+    async def _runner_writeback_then_crash(*args: Any, **kwargs: Any) -> None:
+        nonlocal call_count
+        call_count += 1
+        kwargs["results"].append(
+            ActionResult(
+                tool="review",
+                success=True,
+                detail="tool executed: Formal review submitted",
+                action_result="Formal review submitted",
+            )
+        )
+        raise RuntimeError("Post-writeback transport crash")
+
+    with (
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_rate_limited"
+        ) as mock_mark_rl,
+        patch("webhook_agent.core.execution._submit_formal_review") as mock_submit,
+        patch(
+            "webhook_agent.core.execution._execute_adk_runner",
+            side_effect=_runner_writeback_then_crash,
+        ),
+        patch("webhook_agent.core.execution._is_transient_error", return_value=False),
+    ):
+        results = execute_agent_event(
+            agent=mock_agent,
+            event_data=_make_pr_audit_event(),
+            gh_client=MagicMock(),
+            trace_id="trace-fatal-after-writeback",
+        )
+
+    assert call_count == 1
+    assert any(r.tool == "review" and r.success for r in results)
+    mock_mark_rl.assert_not_called()
+    mock_submit.assert_not_called()
+
+
+def test_transient_error_after_meaningful_writeback_does_not_retry() -> None:
+    """Transient error after a meaningful writeback must not clear results or retry."""
+    mock_agent = _make_mock_execution_agent()
+    mock_agent._advance_model_chain.return_value = "gemini-3.6-flash"
+    call_count = 0
+
+    async def _runner_writeback_then_429(*args: Any, **kwargs: Any) -> None:
+        nonlocal call_count
+        call_count += 1
+        kwargs["results"].append(
+            ActionResult(
+                tool="submit_initial_review",
+                success=True,
+                detail="tool executed: Formal review submitted",
+                action_result="Formal review submitted",
+            )
+        )
+        raise Exception("429 Resource exhausted")
+
+    with (
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_rate_limited"
+        ) as mock_mark_rl,
+        patch("webhook_agent.core.execution._submit_formal_review") as mock_submit,
+        patch(
+            "webhook_agent.core.execution._execute_adk_runner",
+            side_effect=_runner_writeback_then_429,
+        ),
+        patch("webhook_agent.core.execution._is_transient_error", return_value=True),
+        patch("webhook_agent.core.execution.asyncio.sleep") as mock_sleep,
+    ):
+        results = execute_agent_event(
+            agent=mock_agent,
+            event_data=_make_pr_audit_event(),
+            gh_client=MagicMock(),
+            trace_id="trace-429-after-writeback",
+        )
+
+    assert call_count == 1
+    mock_agent._advance_model_chain.assert_not_called()
+    mock_sleep.assert_not_called()
+    mock_mark_rl.assert_not_called()
+    mock_submit.assert_not_called()
+    assert len(results) == 1
+    assert results[0].tool == "submit_initial_review"
+    assert results[0].success is True
+
+
+def test_transient_error_without_meaningful_writeback_clears_results_before_retry() -> None:
+    """Transient error with only read/skipped results must clear results before retrying."""
+    mock_agent = _make_mock_execution_agent()
+    mock_agent._advance_model_chain.return_value = "gemini-3.6-flash"
+    call_count = 0
+
+    async def _runner_retry_then_succeed(*args: Any, **kwargs: Any) -> None:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            kwargs["results"].append(
+                ActionResult(tool="read_file", success=True, detail="tool executed: ok")
+            )
+            kwargs["results"].append(
+                ActionResult(
+                    tool="review",
+                    success=True,
+                    detail="tool executed: Skipped: duplicate",
+                    action_result="Skipped: duplicate",
+                )
+            )
+            raise Exception("503 Service Unavailable")
+        kwargs["results"].append(
+            ActionResult(
+                tool="review",
+                success=True,
+                detail="tool executed: Formal review submitted",
+                action_result="Formal review submitted",
+            )
+        )
+
+    with (
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_rate_limited"
+        ) as mock_mark_rl,
+        patch(
+            "webhook_agent.core.execution._execute_adk_runner",
+            side_effect=_runner_retry_then_succeed,
+        ),
+        patch("webhook_agent.core.execution.asyncio.sleep", new_callable=AsyncMock),
+    ):
+        results = execute_agent_event(
+            agent=mock_agent,
+            event_data=_make_pr_audit_event(),
+            gh_client=MagicMock(),
+            trace_id="trace-clear-before-retry",
+        )
+
+    assert call_count == 2
+    mock_mark_rl.assert_not_called()
+    assert len(results) == 1
+    assert results[0].tool == "review"
+    assert results[0].action_result == "Formal review submitted"
+
+
+def test_abort_agent_execution_skips_finalize_and_mark_completed() -> None:
+    """AbortAgentExecution short-circuits without calling _submit_deterministic_review or mark_completed."""
+    from webhook_agent.core.cancellation import AbortAgentExecution
+
+    mock_agent = _make_mock_execution_agent()
+
+    async def _runner_abort(*args: Any, **kwargs: Any) -> None:
+        kwargs["emitted_texts"].append("Code Review\nVerdict: APPROVE")
+        raise AbortAgentExecution("PR is closed")
+
+    with (
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_completed"
+        ) as mock_mark_done,
+        patch("webhook_agent.core.execution._submit_formal_review") as mock_submit,
+        patch("webhook_agent.core.execution._execute_adk_runner", side_effect=_runner_abort),
+    ):
+        results = execute_agent_event(
+            agent=mock_agent,
+            event_data=_make_pr_audit_event(),
+            gh_client=MagicMock(),
+            trace_id="trace-abort-short-circuit",
+        )
+
+    mock_submit.assert_not_called()
+    mock_mark_done.assert_not_called()
+    assert any(r.tool == "skip_closed_pr" and r.success for r in results)
+
+
+def test_rotate_api_key_rebuilds_workflow_app_and_runner(monkeypatch: pytest.MonkeyPatch) -> None:
+    """rotate_api_key must rebuild the Gemini client and ADK Workflow/App/Runner graph."""
+    import asyncio
+
+    from webhook_agent.core.agent_definition import WebhookAgent
+    from webhook_agent.models.model_factory import get_adk_model as real_get_adk_model
+
+    active_key = {"value": "key-initial"}
+    get_model_calls: list[dict[str, Any]] = []
+
+    def _spy_get_adk_model(**kwargs: Any) -> Any:
+        get_model_calls.append(dict(kwargs))
+        return real_get_adk_model(**kwargs)
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "key-initial")
+    with (
+        patch(
+            "webhook_agent.core.agent_definition.get_model_chain",
+            return_value=["gemini-3.5-flash-lite", "gemma-4-31b-it"],
+        ),
+        patch(
+            "webhook_agent.core.agent_definition.get_active_api_key",
+            side_effect=lambda: active_key["value"],
+        ),
+        patch(
+            "webhook_agent.core.agent_definition.get_adk_model",
+            side_effect=_spy_get_adk_model,
+        ),
+    ):
+        agent = WebhookAgent()
+        initial_runner = agent._runner
+        initial_conv_runner = agent._conversational_runner
+        initial_app = agent._app
+        initial_model_instance = agent._runner.app.root_agent.model
+        initial_session_service = agent._session_service
+
+        asyncio.run(
+            agent._session_service.create_session(
+                app_name=agent._app_name,
+                user_id="owner/repo#99",
+                session_id="owner/repo/99",
+                state={"review_critique": "keep-during-rotation"},
+            )
+        )
+
+        # Same or blank key is a no-op and keeps existing runners intact.
+        assert agent.rotate_api_key("key-initial") is False
+        assert agent.rotate_api_key("   ") is False
+        assert agent._runner is initial_runner
+
+        # Rotating to a fresh key rebuilds client, Workflow, App, and both Runners.
+        assert agent.rotate_api_key("key-rotated") is True
+        assert agent._current_api_key == "key-rotated"
+        assert get_model_calls[-1]["api_key"] == "key-rotated"
+        assert agent._runner is not initial_runner
+        assert agent._conversational_runner is not initial_conv_runner
+        assert agent._app is not initial_app
+        assert agent._code_auditor.model is not initial_model_instance
+        assert agent._runner.app.root_agent is agent._agent
+        assert agent._runner.app.root_agent.model is agent._code_auditor.model
+        assert (
+            agent._conversational_runner.app.root_agent.model is agent._conversational_agent.model
+        )
+        assert all(
+            p1 is not p2
+            for p1, p2 in zip(agent._app.plugins, agent._conversational_app.plugins, strict=True)
+        )
+
+        # Verify session service identity and existing session state are preserved.
+        assert agent._session_service is initial_session_service
+        assert agent._runner.session_service is initial_session_service
+        preserved = asyncio.run(
+            agent._session_service.get_session(
+                app_name=agent._app_name,
+                user_id="owner/repo#99",
+                session_id="owner/repo/99",
+            )
+        )
+        assert preserved is not None
+        assert preserved.state.get("review_critique") == "keep-during-rotation"
+
+
+def test_advance_model_chain_rotates_key_before_marking_depleted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Quota errors must try rotating to a fresh API key before depleting the active model."""
+    from webhook_agent.core.agent_definition import WebhookAgent
+
+    active_key = {"value": "key-tier-1"}
+    monkeypatch.setenv("GOOGLE_API_KEY", "key-tier-1")
+
+    with (
+        patch(
+            "webhook_agent.core.agent_definition.get_model_chain",
+            return_value=["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+        ),
+        patch(
+            "webhook_agent.core.agent_definition.get_active_api_key",
+            side_effect=lambda: active_key["value"],
+        ),
+        patch(
+            "webhook_agent.core.agent_definition._DEPLETED_MODEL_REGISTRY.mark_depleted"
+        ) as mock_mark_depleted,
+    ):
+        agent = WebhookAgent()
+        assert agent._current_model_name == "gemini-3.5-flash-lite"
+        assert agent._current_api_key == "key-tier-1"
+
+        # A fresh key is now active (e.g., tier flip): rotate without depleting the model.
+        active_key["value"] = "key-tier-2"
+        next_model = agent._advance_model_chain(error=RuntimeError("429 RESOURCE_EXHAUSTED"))
+
+        assert next_model == "gemini-3.5-flash-lite"
+        assert agent._current_api_key == "key-tier-2"
+        assert agent._runner.app.root_agent.model is agent._code_auditor.model
+        mock_mark_depleted.assert_not_called()
+
+        # When no fresh key remains and quota hits again, mark depleted and cascade.
+        cascaded_model = agent._advance_model_chain(error=RuntimeError("429 RESOURCE_EXHAUSTED"))
+        mock_mark_depleted.assert_called_once()
+        assert cascaded_model == "gemini-3.1-flash-lite"
+
+
+def test_execute_agent_event_syncs_tier_key_via_rotate_api_key_without_direct_mutation() -> None:
+    """Tier/key change on the same model delegates to rotate_api_key instead of mutating nodes."""
+    mock_agent = _make_mock_execution_agent()
+    mock_agent._current_model_name = "gemini-3.5-flash-lite"
+    mock_agent._current_tier = "free"
+    mock_agent._current_api_key = "free-key"
+    sentinel_model = object()
+    mock_agent._code_auditor = MagicMock(model=sentinel_model)
+    mock_agent.rotate_api_key.return_value = True
+
+    async def _runner_ok(*args: Any, **kwargs: Any) -> None:
+        kwargs["results"].append(
+            MagicMock(
+                tool="review",
+                success=True,
+                detail="tool executed: Formal review submitted",
+                action_result="Formal review submitted",
+            )
+        )
+
+    event_data = _make_pr_audit_event()
+    event_data["tier"] = "paid"
+
+    with (
+        patch(
+            "webhook_agent.core.execution._select_model_for_event",
+            return_value="gemini-3.5-flash-lite",
+        ),
+        patch(
+            "webhook_agent.core.execution.get_active_api_key",
+            return_value="paid-key",
+        ),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.mark_completed"),
+        patch("webhook_agent.core.execution._execute_adk_runner", side_effect=_runner_ok),
+    ):
+        results = execute_agent_event(
+            agent=mock_agent,
+            event_data=event_data,
+            gh_client=MagicMock(),
+            trace_id="trace-key-sync",
+        )
+
+    assert len(results) == 1
+    mock_agent.rotate_api_key.assert_called_once_with("paid-key")
+    mock_agent._switch_model.assert_not_called()
+    assert mock_agent._code_auditor.model is sentinel_model
+
+
+def test_execute_agent_event_rotates_key_on_quota_before_cascading() -> None:
+    """On quota errors, execute_agent_event tries rotate_api_key before _advance_model_chain."""
+    mock_agent = _make_mock_execution_agent()
+    mock_agent._current_model_name = "gemini-3.5-flash-lite"
+    mock_agent._current_tier = "free"
+    mock_agent._current_api_key = "free-key"
+
+    def _rotate_side_effect(new_key: str) -> bool:
+        mock_agent._current_api_key = new_key
+        return True
+
+    mock_agent.rotate_api_key.side_effect = _rotate_side_effect
+
+    active_key = {"value": "free-key"}
+    attempts = 0
+
+    async def _runner_429_then_ok(*args: Any, **kwargs: Any) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            active_key["value"] = "paid-key"
+            raise RuntimeError("429 RESOURCE_EXHAUSTED quota exceeded")
+        kwargs["results"].append(
+            MagicMock(
+                tool="review",
+                success=True,
+                detail="tool executed: Formal review submitted",
+                action_result="Formal review submitted",
+            )
+        )
+
+    with (
+        patch(
+            "webhook_agent.core.execution._select_model_for_event",
+            return_value="gemini-3.5-flash-lite",
+        ),
+        patch(
+            "webhook_agent.core.execution._resolve_tier",
+            return_value="free",
+        ),
+        patch(
+            "webhook_agent.core.execution.get_active_api_key",
+            side_effect=lambda: active_key["value"],
+        ),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.mark_completed"),
+        patch("webhook_agent.core.execution._execute_adk_runner", side_effect=_runner_429_then_ok),
+        patch("webhook_agent.core.execution.asyncio.sleep", new_callable=AsyncMock),
+    ):
+        results = execute_agent_event(
+            agent=mock_agent,
+            event_data=_make_pr_audit_event(),
+            gh_client=MagicMock(),
+            trace_id="trace-rotate-before-deplete",
+        )
+
+    assert attempts == 2
+    assert len(results) == 1
+    mock_agent.rotate_api_key.assert_called_once_with("paid-key")
+    mock_agent._advance_model_chain.assert_not_called()
+
+    # Now verify fallback to _advance_model_chain when no fresh key is available.
+    mock_agent2 = _make_mock_execution_agent()
+    mock_agent2._current_model_name = "gemini-3.5-flash-lite"
+    mock_agent2._current_tier = "free"
+    mock_agent2._current_api_key = "same-key"
+    mock_agent2._advance_model_chain.return_value = "gemini-3.1-flash-lite"
+
+    attempts2 = 0
+
+    async def _runner_429_no_fresh_key(*args: Any, **kwargs: Any) -> None:
+        nonlocal attempts2
+        attempts2 += 1
+        if attempts2 == 1:
+            raise RuntimeError("429 RESOURCE_EXHAUSTED quota exceeded")
+        kwargs["results"].append(
+            MagicMock(
+                tool="review",
+                success=True,
+                detail="tool executed: Formal review submitted",
+                action_result="Formal review submitted",
+            )
+        )
+
+    with (
+        patch(
+            "webhook_agent.core.execution._select_model_for_event",
+            return_value="gemini-3.5-flash-lite",
+        ),
+        patch("webhook_agent.core.execution._resolve_tier", return_value="free"),
+        patch("webhook_agent.core.execution.get_active_api_key", return_value="same-key"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.mark_completed"),
+        patch(
+            "webhook_agent.core.execution._execute_adk_runner",
+            side_effect=_runner_429_no_fresh_key,
+        ),
+        patch("webhook_agent.core.execution.asyncio.sleep", new_callable=AsyncMock),
+    ):
+        results2 = execute_agent_event(
+            agent=mock_agent2,
+            event_data=_make_pr_audit_event(),
+            gh_client=MagicMock(),
+            trace_id="trace-cascade-when-no-key",
+        )
+
+    assert attempts2 == 2
+    assert len(results2) == 1
+    mock_agent2.rotate_api_key.assert_not_called()
+    mock_agent2._advance_model_chain.assert_called_once()
