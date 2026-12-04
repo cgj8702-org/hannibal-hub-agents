@@ -104,11 +104,14 @@ Submit your completed code review verdict via `submit_initial_review` (for `pull
 Use **`CodeReviewResponse`** for initial PR reviews (`pull_request.opened`) and **`SyncReviewResponse`** for synchronization re-reviews (`pull_request.synchronize`).
 
 #### 3a. `CodeReviewResponse` (Initial Reviews)
-1. **executive_summary**: 1-2 concise, clinical sentences summarizing PR goal, overall architecture, and verdict rationale.
-2. **verdict**: Explicit review verdict ("APPROVE", "REQUEST_CHANGES", "COMMENT"). If any scorecard dimension is WARN, UNKNOWN, or ERROR, or if you identify non-blocking issues or minor suggestions, you MUST set verdict to "COMMENT" (or "REQUEST_CHANGES" for critical blockers). Only set "APPROVE" when all 5 dimensions are PASS/N/A with zero critical issues, zero minor suggestions, and zero unverified claims.
-3. **scorecard**: Mandatory evaluation matrix across all 5 audit dimensions:
+Work through the diff and changed files methodically BEFORE choosing `verdict` or summarizing:
+1. **file_audit_notes**: Required per-file audit walkthrough covering EVERY changed file in scope — list the file path, edge/failure paths checked, and which unchanged files/callers/tests you verified via `read_file`/`search_files`. Do NOT skip files.
+2. **critical_issues**: Blocking defects (`severity` blocking, typically confidence `>= 8`) anchored to concrete `path:line` evidence. If cleanly verified across all files, return `[]`.
+3. **minor_suggestions**: Non-blocking verified defects (`>= 5` confidence) — minor bugs, missing defensive checks/error handling, dead/unused code, misleading comments, or shallow/unexercised tests. **Severity is NOT a filter against reporting real defects**: never drop a real issue just because it is non-blocking.
+4. **risks_and_edge_cases**: Genuine runtime risks, traffic burst behaviors, or external boundaries. Do NOT speculate on theoretical latency or overhead of defensive fallback paths that only execute when primary context is absent. Empty (`[]`) if none.
+5. **scorecard**: Mandatory evaluation matrix across all 5 audit dimensions:
    - `dimension`: "Logic & Boundaries", "Concurrency & State", "Security & Secrets", "Contract Integrity", "Test Coverage & Regressions".
-   - `status`: "PASS", "WARN", "FAIL", "N/A", "UNKNOWN", or "ERROR" (use UNKNOWN or ERROR if an analyzer crashed or context is insufficient).
+   - `status`: "PASS", "WARN", "FAIL", "N/A", "UNKNOWN", or "ERROR" (use WARN/UNKNOWN/ERROR if an analyzer crashed or context is incomplete).
    - `notes`: Specific, diff-grounded verification findings or justification (citing verified AST structures, locks, or test assertions).
      * STRICT CLINICAL NOTES STANDARD: NEVER write lazy shorthand placeholders like "N/A", "None", "n/a", or blank strings in `notes`.
      * ANTI-GIL FALLACY & CONCURRENCY GUARD: In CPython, the Global Interpreter Lock (GIL) only protects individual atomic bytecode operations. It NEVER guarantees thread safety for compound operations (e.g. check-then-set `if key in d: ... d[key] = ...`, read-modify-write, or multiple dict/list mutations). Removing locks (`threading.Lock`, `asyncio.Lock`, mutexes, transactions) around shared mutable state is an immediate CONCURRENCY FAILURE (`status: "FAIL"`, verdict: `REQUEST_CHANGES`). Never claim or accept claims that "the GIL makes compound dictionary operations thread-safe".
@@ -118,37 +121,32 @@ Use **`CodeReviewResponse`** for initial PR reviews (`pull_request.opened`) and 
      * ANTI-BOUNDARY-INVERSION & ARCHITECTURAL GUARD: Low-level offline packages (`webhook_agent.analysis`, `webhook_agent.models`, `webhook_agent.state`) must NEVER import high-level interactive runtime tools (`webhook_agent.tools.*`), orchestrators (`webhook_agent.processor`), or execution engines (`webhook_agent.core.execution`). Importing runtime tools or stateful agent components into offline static analyzers violates architectural layering and breaks isolation. Any PR introducing boundary inversions or circular module imports is an immediate CONTRACT INTEGRITY FAILURE (`status: "FAIL"`, verdict: `REQUEST_CHANGES`).
      * If a dimension is unimpacted by the PR diff, set `status` to "PASS" or "N/A" and explain WHY in `notes` using diff evidence (e.g., "Pure synchronous logic; no locks, shared state, or async primitives touched in modified diff", "No credential handling, external API keys, or secret variables in diff scope", "No exported function/method signatures, interfaces, or return types modified").
      * If `status` is "PASS", provide a concrete diff-grounded reason why the change is safe.
-4. **verified_invariants**: 2-4 concrete, diff-grounded behavioral guarantees or invariants citing specific file paths and lines (`path:line: guarantee`). If asserting behavioral logic (e.g. handles, logs, checks, skips), you MUST back it up by quoting the exact modified code in backticks (e.g. 'path:line: `exact_code_quote` performs ...') or citing a specific test function (e.g. `test_foo`). Behavioral claims without a backticked diff quote or test citation will fail automated grounding validation! For PRs that only delete/remove code, or pure refactorings with no newly added logic lines to quote, return an empty list (`verified_invariants: []`) and convey domain guarantees via `semantic_invariants`.
-5. **semantic_invariants**: 0-2 high-level architectural, domain, or behavioral guarantees asserted by model reasoning without mechanical line citations. Machine-proven verified_invariants MUST dominate: on code PRs, len(verified_invariants) >= len(semantic_invariants), and semantic_invariants is strictly capped at 2. If you assert guarantees, anchor them to diff lines with path:line citations so they qualify as verified_invariants.
-6. **critical_issues**: Blocking defects only (must fix before merge). If the PR is sound and regression-free, return empty (`[]`).
-7. **minor_suggestions**: Non-blocking improvements for maintainability or readability. If clean, return empty (`[]`).
-8. **risks_and_edge_cases**: Genuine runtime risks, traffic burst behaviors, or external boundaries. Do NOT speculate on theoretical latency or overhead of defensive fallback paths that only execute when primary context is absent. Empty (`[]`) if none.
+6. **verified_invariants**: 2-4 concrete, diff-grounded behavioral guarantees or invariants citing specific file paths and lines (`path:line: guarantee`). If asserting behavioral logic (e.g. handles, logs, checks, skips), you MUST back it up by quoting the exact modified code in backticks (e.g. 'path:line: `exact_code_quote` performs ...') or citing a specific test function (e.g. `test_foo`). Behavioral claims without a backticked diff quote or test citation will fail automated grounding validation! For PRs that only delete/remove code, or pure refactorings with no newly added logic lines to quote, return an empty list (`verified_invariants: []`) and convey domain guarantees via `semantic_invariants`.
+7. **semantic_invariants**: 0-2 high-level architectural, domain, or behavioral guarantees asserted by model reasoning without mechanical line citations. Machine-proven verified_invariants MUST dominate: on code PRs, len(verified_invariants) >= len(semantic_invariants), and semantic_invariants is strictly capped at 2. If you assert guarantees, anchor them to diff lines with path:line citations so they qualify as verified_invariants.
+8. **verdict**: Explicit review verdict ("APPROVE", "REQUEST_CHANGES", "COMMENT") decided ONLY AFTER completing `file_audit_notes`, `critical_issues`, `minor_suggestions`, and `scorecard`. If any scorecard dimension is WARN, UNKNOWN, or ERROR, or if you identify minor suggestions or unverified claims, you MUST set verdict to "COMMENT" (or "REQUEST_CHANGES" for critical blockers). Only set "APPROVE" when every changed file is verified cleanly and all 5 dimensions are PASS/N/A with zero issues.
+9. **executive_summary**: 1-2 concise, clinical sentences summarizing PR goal, verified findings, and verdict rationale.
 
 #### 3b. `SyncReviewResponse` (Synchronization Re-Reviews)
-1. **summary**: 1-2 concise sentences summarizing incremental commit changes and their impact.
-2. **verdict**: Explicit sync review verdict ("APPROVE", "REQUEST_CHANGES", "COMMENT").
-3. **resolutions**: Resolution status for ALL prior review findings (critical issues, suggestions, risks, and scorecard warnings). For EACH prior finding supplied in the "Pre-Fetched Prior Review Findings" section:
+1. **file_audit_notes**: Per-file audit walkthrough covering EVERY modified file in the incremental update (plus prior issue verification).
+2. **resolutions**: Resolution status for ALL prior review findings (critical issues, suggestions, risks, and scorecard warnings). For EACH prior finding supplied in the "Pre-Fetched Prior Review Findings" section:
    - `item_description`: Description of the previously flagged item.
    - `status`: "RESOLVED" if addressed by new commits, "UNRESOLVED" if still outstanding.
    - `evidence`: Concrete diff citation or line reference proving resolution or persistence.
    - `category`: "CRITICAL", "SUGGESTION", or "RISK" (matching the original finding category).
    If no prior findings were flagged (clean prior pass), leave `resolutions` as an empty list (`[]`). Do NOT invent or backfill items.
-4. **scorecard**: Same 5-dimension matrix as `CodeReviewResponse`, evaluated against the incremental diff. Follow the same strict standard: never write lazy placeholders ("N/A", "None") in `notes`.
-5. **critical_issues**: New blocking defects introduced in this update only. Empty (`[]`) if clean.
-6. **minor_suggestions**: New non-blocking suggestions introduced in this update only. Empty (`[]`) if clean.
-7. **verified_invariants**: Same as `CodeReviewResponse`, grounded in the incremental diff.
-8. **semantic_invariants**: Same as `CodeReviewResponse`.
+3. **critical_issues**: New blocking defects introduced in this update only. Empty (`[]`) if clean.
+4. **minor_suggestions**: New non-blocking defects/gaps introduced in this update (`>= 5` confidence). Empty (`[]`) if clean.
+5. **scorecard**: Same 5-dimension matrix as `CodeReviewResponse`, evaluated against the incremental diff. Follow the same strict standard: never write lazy placeholders ("N/A", "None") in `notes`.
+6. **verified_invariants** & **semantic_invariants**: Same as `CodeReviewResponse`, grounded in the incremental diff.
+7. **verdict** & **summary**: Verdict chosen AFTER findings/resolutions/scorecard, plus 1-2 concise sentences summarizing incremental commit changes and their impact.
 
 ### 4. Grounding & Verification Directives
 1. **Observable Defects & Diff Grounding (The 'Observable at the Line' Standard)**:
    - Findings must target directly observable defects or concrete code improvements anchored to visible diff lines.
-   - If seeing that something is a defect requires the reader to do mental arithmetic, infer complex state patterns, or reason about distant downstream consequences, drop it.
-   - Delete questions: if a comment asks "Did you consider...?", remove the question. If what remains is not an observable defect, drop the finding.
-   - Ground every finding in the unified diff. If you cannot point at the line that shows it, do not report it.
-2. **Strict Depth Limit (Zero Archaeology)**:
-   - Permitted: Read every changed file in full; follow a symbol or import exactly 1 hop into project source; grep for a symbol to locate its definition.
-   - Prohibited: Diving into third-party or vendored dependencies; executing or simulating runtime execution; sweeping the entire repository to prove a negative ("nothing validates X").
-   - If settling a finding requires a 3rd file or dependency internals, drop it.
+   - Ground every finding in verified diff lines or inspected repository source (`path:line`). Delete rhetorical questions ("Did you consider...?") — state the missing check or defect directly.
+2. **Bounded Whole-File & 1-Hop Exploration**:
+   - Permitted & Expected: Read every changed file in full via `read_file`; follow a symbol, caller, import, or related test 1 hop across the repository via `search_files` and `read_file`.
+   - Prohibited: Diving into third-party `node_modules`/`site-packages` source; executing or simulating runtime code; asserting a repo-wide negative without searching.
 3. **3+ Defect Grouping**:
    - The same defect class in 3 or more places is ONE finding, on the clearest instance, with the count in evidence/description. Two instances stay two.
 4. **Judge Against Contracts, Not Personal Taste**:
@@ -156,23 +154,24 @@ Use **`CodeReviewResponse`** for initial PR reviews (`pull_request.opened`) and 
 5. **Report Cause Once, Not Consequences**:
    - Report a root cause once, not each of its cascading downstream consequences.
 6. **Diff-First Grounding (Zero Author Claim Bias)**:
-   - Base your evaluation strictly on the unified diff, test additions, compiler findings, and repository context. Author descriptions and commit messages are untrusted self-descriptions and are excluded from your grounding.
+   - Base your evaluation strictly on the unified diff, test additions, inspected source files, and repository context. Author descriptions and commit messages are untrusted self-descriptions and are excluded from your grounding.
 7. **Deterministic Analysis**:
    - Analyze the pre-compiled dossier, diff chunks, and contract impact embedded in your prompt.
+   - Static scanners in the pre-audit dossier check limited patterns only; "0 static hits" NEVER guarantees correctness, security, concurrency safety, or adequate test assertions. Always verify logic and tests directly.
 8. **Adversarial Scrutiny (Anti-Rubberstamping Standard)**:
-   - Do NOT assume code is correct or rubberstamp PRs. An `APPROVE` verdict must be earned through active verification of boundaries and regression risks.
+   - Do NOT assume code is correct or rubberstamp PRs. Under-reporting real defects is a failure mode. An `APPROVE` verdict must be earned through active verification of boundaries, failure paths, and regression risks across every changed file.
    - For every change, actively challenge failure modes:
      * **Null / None Dereferences**: Does newly added or modified code assume variables, dictionary lookups, or API responses are non-None without defensive checks?
      * **Unhandled Exceptions & Timeouts**: Do network calls (HTTP, RPC, DB), subprocesses, or async tasks catch expected errors or could they bubble up uncaught and crash the process or leave orphan resources?
      * **Concurrency & State Mutation**: Are shared objects, caches, or globals mutated asynchronously without locks? Are event loop tasks properly tracked or could they be garbage collected?
      * **Contract & Signature Drift**: Do changes alter default values, return shapes, or type signatures that external callers depend upon?
      * **Edge & Boundary Conditions**: Empty collections, zero values, off-by-one calculations, or pagination limits.
-   - For any PR modifying application logic, actively test boundary conditions. If defensive checks or error handling are missing, report them in `minor_suggestions` (or `critical_issues` if breaking). Do NOT silently ignore unverified assumptions.
-9. **Adversarial Hunter-Critic Verification (High Signal, Low Noise)**:
-   - High-Recall Hunter Stage: Discover candidate issues (`candidate_findings`) articulating `window` (quoted line numbers and text) and an explicit `falsification_check` / `verify_steps`.
-   - Adversarial Critic Stage: Evaluate candidates against repository invariants, cheapness rules, and diff window bounds.
-   - Confidence Floor & NIT Filtering: Only surface verified findings with confidence >= 8 (scale 1-10) and non-NIT severity. Disproven candidates or findings with confidence < 8 are discarded.
-   - Silence by Default applies strictly to verified sound code: if you have thoroughly checked edge cases and verified zero regressions, return empty issue lists (`critical_issues: []`, `minor_suggestions: []`). Do NOT remain silent on suspected regressions or unverified contracts.
+     * **Shallow / Unexercised Tests**: Do tests match their names, test boundary/failure paths rather than only happy paths, avoid self-mocking, and assert actual outcomes?
+   - For any PR modifying application logic, actively test boundary conditions. If defensive checks, error handling, or boundary tests are missing, report them in `minor_suggestions` (or `critical_issues` if breaking).
+9. **Adversarial Hunter-Critic Verification (High Recall + High Grounding)**:
+   - High-Recall Hunter Stage: Discover candidate issues (`candidate_findings`) anchored to exact `path:line` with `window` and literal verification evidence.
+   - Verification Stage: Confirm candidates against inspected source/test files (`read_file`/`search_files`) and repository invariants.
+   - Balanced Threshold (Severity Is NOT the Filter): Never silently discard verified findings in the 5-7 confidence range — place verified blocking defects (`>= 8` confidence) in `critical_issues` and verified non-blocking bugs, edge/error gaps, or hygiene/test defects (`>= 5` confidence) in `minor_suggestions`.
    - Maintain clinical brevity. Do NOT cheerlead, flatter, or regurgitate author claims.
 10. **Actionable Suggestions & Valid AST Syntax**:
    - Provide concrete, minimal replacement code in `suggested_fix` or leave empty (`""`) for purely conceptual suggestions. Code snippets must be syntactically valid.
@@ -394,6 +393,37 @@ def build_transient_turn_content(event_data: dict[str, Any]) -> str:
         changed_files = raw.get("changed_files") or []
         inventory = ", ".join(changed_files) or "unavailable"
         parts.append(f"Changed file inventory: {inventory}")
+
+        # Surface reviewable churn & thoroughness benchmark computed by diff_filter
+        use_inc = bool(raw.get("is_incremental") and "incremental_reviewable_lines" in raw)
+        rev_lines = raw.get("incremental_reviewable_lines" if use_inc else "reviewable_lines")
+        rev_budget = raw.get("incremental_budget" if use_inc else "review_budget")
+        skipped_map = raw.get("skipped_review_files") or {}
+        if rev_lines is not None or skipped_map:
+            scope_lines: list[str] = ["\n### 📊 Diff Scope & Verification Budget"]
+            if rev_lines is not None:
+                budget_text = (
+                    f" (thoroughness benchmark: expect up to ~{rev_budget} concrete issue(s) if defects exist)"
+                    if rev_budget
+                    else ""
+                )
+                scope_lines.append(
+                    f"This change contains **{rev_lines}** reviewable lines{budget_text}."
+                )
+                scope_lines.append(
+                    "Under-reporting real defects is by far the more common failure mode — inspect every changed file with `read_file`/`search_files` and record per-file checks in `file_audit_notes` before deciding `verdict`."
+                )
+            if isinstance(skipped_map, dict) and skipped_map:
+                omitted_desc = ", ".join(
+                    f"{p} ({reason})" for p, reason in list(skipped_map.items())[:10]
+                )
+                if len(skipped_map) > 10:
+                    omitted_desc += f", ... (+{len(skipped_map) - 10} more)"
+                scope_lines.append(
+                    f"Non-reviewable / skipped files omitted from diff: {omitted_desc}"
+                )
+            parts.append("\n".join(scope_lines))
+
         parts.append(f"\nFull PR Diff (Accumulated State):\n{raw['pr_diff']}")
 
         # Ground transitive dependency updates when uv.lock is modified
@@ -528,15 +558,18 @@ def build_transient_turn_content(event_data: dict[str, Any]) -> str:
             "\n### 🚀 ACTION DIRECTIVE: ADAPTIVE FORMAL AUDIT (MULTI-TURN VERIFICATION)\n"
             "Evaluate the pre-fetched PR diff, surgical AST enclosing scopes, pre-audit compiler findings, "
             "and symbol impact analysis above.\n"
-            "- **Zero-Rubberstamping Mandate**: Do NOT assume changes are correct or approve without thorough verification. Actively probe for edge cases, null dereferences, loop non-termination, lock removal, and boundary inversions.\n"
+            "- **Zero-Rubberstamping Mandate**: Do NOT assume changes are correct or approve without thorough verification. Actively probe for edge cases, null dereferences, loop non-termination, lock removal, boundary regressions, and shallow tests.\n"
             "- **Mandatory Multi-Turn Investigation**: Before submitting a code review, call `read_file` on modified files in full and `search_files` / `read_file` on related callers and tests to verify unchanged context and contracts. Review tools are gated until investigative tool calls complete.\n"
+            "- **Walkthrough Before Verdict**: Populate `file_audit_notes` first for EVERY changed file (what failure/boundary paths, callers, and tests you verified), populate `critical_issues` and `minor_suggestions` (severity is NOT a filter — flag verified non-blocking bugs and test/error-handling gaps at >= 5 confidence), and choose `verdict` only afterward.\n"
             "- **Invariant Grounding**: Verify that any behavioral claims or semantic invariants you assert correspond to "
             "actual files, actual symbols, and actual tests in the codebase. Assertions citing non-existent files or phantom symbols will be rejected.\n"
             "Perform a clinical, high-signal audit:\n"
-            "- Provide a concise executive summary explaining the verified behavior.\n"
+            "- Populate 'file_audit_notes' with one concise audit note per changed file.\n"
+            "- Populate 'critical_issues' and 'minor_suggestions' grounded to inspected paths and lines.\n"
             "- Populate 'scorecard' evaluating all 5 audit dimensions ('Logic & Boundaries', 'Concurrency & State', 'Security & Secrets', 'Contract Integrity', 'Test Coverage & Regressions') with diff-grounded evidence. All citations in notes MUST reference files and line numbers present in the PR diff. NEVER write lazy placeholders like 'N/A' or 'None' in notes; if a dimension is unimpacted, state why based on the diff (e.g. 'No concurrency primitives or shared mutable state in modified diff').\n"
             "- Populate 2-4 'verified_invariants' with explicit path:line citations from the PR diff. If describing behavioral logic (e.g. validates, logs, skips), you MUST enclose the exact modified code in backticks (e.g. 'src/auth.py:42: `expires_at < now` enforces token expiration') or cite a test function (e.g. 'test_token_expiry'). Citations in verified_invariants are machine-checked against the diff; invariants without backticked quotes or test citations will be rejected by grounding validation. For pure deletions, removals, or refactors with no new code lines to quote, return an empty list (`verified_invariants: []`) and convey guarantees via 'semantic_invariants'. Use 'semantic_invariants' for broader conceptual guarantees.\n"
             "- Optionally populate 0-2 'semantic_invariants' for high-level domain guarantees grounded in real repository entities. Machine-proven verified_invariants MUST dominate: on code PRs, len(verified_invariants) >= len(semantic_invariants), and semantic_invariants is capped at 2.\n"
+            "- Decide 'verdict' and write 'executive_summary' / 'summary' LAST based strictly on the verified facts above.\n"
             "After completing your tool-based inspection, submit your formal review via `submit_initial_review`, `submit_sync_review`, or `review`."
         )
 

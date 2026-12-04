@@ -313,6 +313,7 @@ Confidence: 4/5
 def test_normalize_code_review_dict_edge_cases():
     """Verify self-healing normalizer handles empty inputs, non-dict objects, and string lists."""
     assert normalize_code_review_dict({}) == {
+        "file_audit_notes": [],
         "executive_summary": "Autonomous PR code review report.",
         "scorecard": [],
         "candidate_findings": [],
