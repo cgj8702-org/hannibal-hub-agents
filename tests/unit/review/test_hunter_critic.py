@@ -319,8 +319,17 @@ def test_review_enforcer_candidate_findings_extraction() -> None:
                 "line_number": 50,
                 "severity": "MEDIUM",
                 "confidence_score": 6,
-                "title": "Low confidence edge case",
+                "title": "Moderate confidence edge case",
                 "description": "Possible None return",
+            },
+            {
+                "id": "cand-4",
+                "file_path": "src/routes.py",
+                "line_number": 75,
+                "severity": "LOW",
+                "confidence_score": 3,
+                "title": "Speculative noise",
+                "description": "Low confidence guesswork",
             },
         ],
         "verified_invariants": [
@@ -349,9 +358,11 @@ def test_review_enforcer_candidate_findings_extraction() -> None:
     # cand-1 (CRITICAL, score 9) survives into critical_issues, enforcing REQUEST_CHANGES
     assert enforced_verdict == "REQUEST_CHANGES"
     assert "SQL Injection vulnerability" in rendered_body
-    # cand-2 (NIT) and cand-3 (score 6) must not appear
+    # cand-3 (score 6) is preserved in minor_suggestions rather than dropped
+    assert "Moderate confidence edge case" in rendered_body
+    # cand-2 (NIT) and cand-4 (score 3 < 5) must be dropped
     assert "Spacing nit" not in rendered_body
-    assert "Low confidence edge case" not in rendered_body
+    assert "Speculative noise" not in rendered_body
     assert inline_comments == []
 
 
