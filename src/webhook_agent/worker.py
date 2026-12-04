@@ -119,6 +119,29 @@ def publish_dead_letter(
         return False
 
 
+def _nack_messages(
+    subscriber: Any,
+    subscription_path: str,
+    ack_ids: list[str],
+    reason: str,
+) -> None:
+    """Explicitly nack Pub/Sub messages (ack deadline = 0) for immediate redelivery."""
+    valid_ack_ids = [ack_id for ack_id in ack_ids if ack_id]
+    if not valid_ack_ids:
+        return
+    logger.info("🔄 Nacking %d message(s) (%s)", len(valid_ack_ids), reason)
+    try:
+        subscriber.modify_ack_deadline(
+            request={
+                "subscription": subscription_path,
+                "ack_ids": valid_ack_ids,
+                "ack_deadline_seconds": 0,
+            }
+        )
+    except Exception as exc:
+        logger.warning("Failed to nack message(s) (%s): %s", reason, exc)
+
+
 def _is_transient(exc: BaseException) -> bool:
     """Check if an exception represents a transient failure eligible for retry."""
     if isinstance(
@@ -181,6 +204,7 @@ def _lease_extender(
             if stop_event.wait(interval_seconds):
                 break
             _extend_once()
+            touch_worker_heartbeat()
 
     # Extend immediately on entry so short subscription ack deadlines (e.g. 10s)
     # do not expire before the first periodic heartbeat fires.
@@ -264,19 +288,13 @@ def main() -> int:
     publisher = pubsub_v1.PublisherClient()
 
     subscription_path = subscription
-    keep_running = True
-    shutdown_initiated = False
-    shutdown_start_time = 0.0
-    GRACEFUL_SHUTDOWN_TIMEOUT = 60.0  # seconds
+    shutdown_event = threading.Event()
 
     def _signal_handler(signum: int, frame: Any) -> None:
-        nonlocal keep_running, shutdown_initiated, shutdown_start_time
-        if not keep_running:
+        if shutdown_event.is_set():
             return  # Already shutting down; ignore repeated signals
         logger.info("🛑 Signal %s received, initiating graceful shutdown...", signum)
-        keep_running = False
-        shutdown_initiated = True
-        shutdown_start_time = time.time()
+        shutdown_event.set()
 
     signal.signal(signal.SIGINT, _signal_handler)
     signal.signal(signal.SIGTERM, _signal_handler)
@@ -299,17 +317,9 @@ def main() -> int:
             }
         },
     )
-    while keep_running:
+    while not shutdown_event.is_set():
         touch_worker_heartbeat()
         now = time.time()
-
-        # Check for graceful shutdown timeout
-        if shutdown_initiated and (now - shutdown_start_time) > GRACEFUL_SHUTDOWN_TIMEOUT:
-            logger.warning(
-                "⏰ Graceful shutdown timeout (%ds) exceeded, forcing exit...",
-                GRACEFUL_SHUTDOWN_TIMEOUT,
-            )
-            break
 
         # Periodic Review Checkpoint Resume Sweep (Every 60s when ENABLE_REVIEW_RESUME=1)
         if (
@@ -354,12 +364,15 @@ def main() -> int:
         if not response.received_messages:
             continue
 
-        # Don't start new work if shutdown has been initiated
-        if shutdown_initiated:
-            logger.info(
-                "🛑 Shutdown initiated, not processing new message, allowing Pub/Sub to redeliver"
+        # Explicitly nack pulled messages if shutdown began during subscriber.pull()
+        if shutdown_event.is_set():
+            _nack_messages(
+                subscriber,
+                subscription_path,
+                [rm.ack_id for rm in response.received_messages],
+                "shutdown initiated",
             )
-            continue
+            break
 
         message = response.received_messages[0].message
         ack_id = response.received_messages[0].ack_id
@@ -372,6 +385,7 @@ def main() -> int:
             # Delegate all routing, filtering, and execution to the processor
             # Extend Pub/Sub ack deadline periodically during long-running processing
             max_attempts = len(_RETRY_DELAYS) + 1
+            aborted_for_shutdown = False
             with _lease_extender(subscriber, subscription_path, ack_id):
                 for attempt in range(max_attempts):
                     try:
@@ -389,10 +403,20 @@ def main() -> int:
                                 exc,
                                 jittered_delay,
                             )
-                            if jittered_delay > 0:
-                                time.sleep(jittered_delay)
+                            if jittered_delay > 0 and shutdown_event.wait(jittered_delay):
+                                aborted_for_shutdown = True
+                                break
                             continue
                         raise
+
+            if aborted_for_shutdown:
+                _nack_messages(
+                    subscriber,
+                    subscription_path,
+                    [ack_id],
+                    "shutdown during retry backoff",
+                )
+                break
 
             subscriber.acknowledge(request={"subscription": subscription_path, "ack_ids": [ack_id]})
             logger.debug("✅ Acked message: %s", str(message.message_id)[-4:])
