@@ -183,3 +183,143 @@ def test_tier1_router_failing_ci_gate_terminates():
     ):
         status = handle_tier_1_programmatic(gh, payload, "pull_request.opened", "del-303")
         assert status == Tier1Status.TERMINAL
+
+
+@pytest.mark.parametrize(
+    "canonical",
+    ["pull_request_review_requested", "pull_request.review_requested"],
+)
+def test_tier1_router_review_requested_respects_auto_review_gate(canonical: str):
+    """Both underscore and dotted review_requested canonicals obey ENABLE_AUTOMATIC_PR_REVIEWS."""
+    gh = MagicMock()
+    payload = {
+        "repository": {"full_name": "owner/repo"},
+        "canonical": canonical,
+        "raw_payload": {
+            "pull_request": {
+                "number": 103,
+                "state": "open",
+                "head": {"sha": "abc1234"},
+            }
+        },
+    }
+    with patch(
+        "webhook_agent.events.tier1_router.is_automatic_pr_review_enabled",
+        return_value=False,
+    ):
+        status = handle_tier_1_programmatic(gh, payload, canonical, "del-rr-disabled")
+        assert status == Tier1Status.TERMINAL
+
+
+@pytest.mark.parametrize(
+    "canonical",
+    ["pull_request_review_requested", "pull_request.review_requested"],
+)
+def test_tier1_router_review_requested_checks_duplicate_review_gate(canonical: str):
+    """Both review_requested canonicals run live_pr duplicate-review gating when auto-review is on."""
+    gh = MagicMock()
+    live_pr = MagicMock()
+    live_pr.state = "open"
+    live_pr.head.sha = "abc1234"
+    gh.get_repo.return_value.get_pull.return_value = live_pr
+    payload = {
+        "repository": {"full_name": "owner/repo"},
+        "canonical": canonical,
+        "raw_payload": {
+            "pull_request": {
+                "number": 104,
+                "state": "open",
+                "head": {"sha": "abc1234"},
+            }
+        },
+    }
+    with (
+        patch(
+            "webhook_agent.events.tier1_router.is_automatic_pr_review_enabled",
+            return_value=True,
+        ),
+        patch(
+            "webhook_agent.events.tier1_router.evaluate_dependency_fast_path",
+            return_value=False,
+        ),
+    ):
+        with patch(
+            "webhook_agent.events.tier1_router.last_bot_review_sha",
+            return_value=(True, "abc1234"),
+        ):
+            status = handle_tier_1_programmatic(gh, payload, canonical, "del-rr-dup")
+            assert status == Tier1Status.TERMINAL
+
+        with patch(
+            "webhook_agent.events.tier1_router.last_bot_review_sha",
+            return_value=(False, ""),
+        ):
+            status = handle_tier_1_programmatic(gh, payload, canonical, "del-rr-new")
+            assert status == Tier1Status.ADVANCE
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        __import__("github").GithubException(502, {"message": "Bad Gateway"}, {}),
+        __import__("github").GithubException(429, {"message": "Too Many Requests"}, {}),
+        __import__("github").GithubException(403, {"message": "API rate limit exceeded"}, {}),
+        TimeoutError("GitHub read timed out"),
+        ConnectionError("Connection reset by peer"),
+        __import__("httpx").ConnectTimeout("connect timeout"),
+    ],
+)
+def test_tier1_router_live_pr_check_reraises_transient_errors(exc):
+    """Transient GitHub/network errors during live PR verification must re-raise for retry."""
+    gh = MagicMock()
+    gh.get_repo.return_value.get_pull.side_effect = exc
+    payload = {
+        "repository": {"full_name": "owner/repo"},
+        "canonical": "pull_request.opened",
+        "raw_payload": {
+            "pull_request": {
+                "number": 105,
+                "state": "open",
+                "head": {"sha": "abc1234"},
+            }
+        },
+    }
+    with (
+        patch(
+            "webhook_agent.events.tier1_router.is_automatic_pr_review_enabled",
+            return_value=True,
+        ),
+        patch("webhook_agent.events.tier1_router.is_ci_gate_enabled", return_value=False),
+    ):
+        with pytest.raises(type(exc)):
+            handle_tier_1_programmatic(gh, payload, "pull_request.opened", "del-transient")
+
+
+def test_tier1_router_live_pr_check_terminates_on_permanent_404():
+    """Permanent GitHub 404/410 during live PR verification still returns Tier1Status.TERMINAL."""
+    from github import GithubException
+
+    gh = MagicMock()
+    gh.get_repo.return_value.get_pull.side_effect = GithubException(
+        404, {"message": "Not Found"}, {}
+    )
+    payload = {
+        "repository": {"full_name": "owner/repo"},
+        "canonical": "pull_request.opened",
+        "raw_payload": {
+            "pull_request": {
+                "number": 106,
+                "state": "open",
+                "head": {"sha": "abc1234"},
+            }
+        },
+    }
+    with (
+        patch(
+            "webhook_agent.events.tier1_router.is_automatic_pr_review_enabled",
+            return_value=True,
+        ),
+        patch("webhook_agent.events.tier1_router.is_ci_gate_enabled", return_value=False),
+    ):
+        status = handle_tier_1_programmatic(gh, payload, "pull_request.opened", "del-404")
+        assert status == Tier1Status.TERMINAL
