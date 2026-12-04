@@ -345,6 +345,21 @@ class TestErrorClassification:
         publisher.publish.side_effect = Exception("Pub/Sub down")
         assert _post(module, _pr_payload(), "pull_request")[1] == 500
 
+    def test_oversized_payload_is_202_dropped(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        module = _load_router(monkeypatch)
+        publisher = _stub_publisher(module, monkeypatch)
+        monkeypatch.setattr(module, "MAX_PUBSUB_PAYLOAD_BYTES", 512)
+        payload = _pr_payload()
+        payload["padding"] = "x" * 1024
+        with caplog.at_level("WARNING"):
+            resp_body, status = _post(module, payload, "pull_request")
+        assert status == 202
+        assert "exceeds Pub/Sub size limit" in resp_body
+        publisher.publish.assert_not_called()
+        assert "Dropping oversized webhook payload" in caplog.text
+
 
 class TestCrossSystemParity:
     def test_router_drop_list_is_strict_subset_of_worker_suppression(

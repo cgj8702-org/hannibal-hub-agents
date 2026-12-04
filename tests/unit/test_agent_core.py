@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from webhook_agent.processor import (
-    AgentCore,
+    WebhookProcessor,
     generate_trace_id,
 )
 from webhook_agent.webhook_types import ActionResult
@@ -35,8 +35,14 @@ class TestGenerateTraceId:
 
 
 class TestAgentCoreRun:
+    def _make_processor(self, dry_run: bool = True) -> WebhookProcessor:
+        proc = WebhookProcessor()
+        proc._gh = MagicMock()
+        proc.dry_run = dry_run
+        return proc
+
     def test_dry_run_returns_success(self):
-        core = AgentCore(gh_client=MagicMock(), dry_run=True)
+        proc = self._make_processor(dry_run=True)
         ev = {
             "delivery_id": "test-001",
             "event_name": "pull_request",
@@ -46,7 +52,7 @@ class TestAgentCoreRun:
             "repository": {"full_name": "owner/repo"},
             "raw_payload": {"pull_request": {"number": 1}, "action": "opened"},
         }
-        results = core.run(ev, "owner/repo")
+        results = proc._run_agent(ev, "owner/repo")
         # Dry-run: WebhookAgent returns a single dry-run result
         assert len(results) == 1
         assert results[0].tool == "plan"
@@ -54,7 +60,7 @@ class TestAgentCoreRun:
         assert "dry-run" in results[0].detail
 
     def test_bot_sender_blocked_by_writeback_policy(self):
-        core = AgentCore(gh_client=MagicMock(), dry_run=True)
+        proc = self._make_processor(dry_run=True)
         ev = {
             "delivery_id": "test-002",
             "event_name": "pull_request",
@@ -64,14 +70,14 @@ class TestAgentCoreRun:
             "repository": {"full_name": "owner/repo"},
             "raw_payload": {"pull_request": {"number": 1}, "action": "opened"},
         }
-        results = core.run(ev, "owner/repo")
+        results = proc._run_agent(ev, "owner/repo")
         assert len(results) == 1
         assert results[0].success is False
         assert "writeback policy" in results[0].detail
 
     def test_bot_sender_without_suffix_blocked(self):
         """Bot sender without [bot] suffix is also blocked by writeback policy."""
-        core = AgentCore(gh_client=MagicMock(), dry_run=True)
+        proc = self._make_processor(dry_run=True)
         ev = {
             "delivery_id": "test-002b",
             "event_name": "pull_request",
@@ -81,13 +87,13 @@ class TestAgentCoreRun:
             "repository": {"full_name": "owner/repo"},
             "raw_payload": {"pull_request": {"number": 1}, "action": "opened"},
         }
-        results = core.run(ev, "owner/repo")
+        results = proc._run_agent(ev, "owner/repo")
         assert len(results) == 1
         assert results[0].success is False
         assert "writeback policy" in results[0].detail
 
     def test_read_only_event_blocked(self):
-        core = AgentCore(gh_client=MagicMock(), dry_run=True)
+        proc = self._make_processor(dry_run=True)
         ev = {
             "delivery_id": "test-003",
             "event_name": "ping",
@@ -96,7 +102,7 @@ class TestAgentCoreRun:
             "repository": {"full_name": "owner/repo"},
             "raw_payload": {"action": "ping"},
         }
-        results = core.run(ev, "owner/repo")
+        results = proc._run_agent(ev, "owner/repo")
         # ping is read-only, WebhookAgent blocks it
         assert len(results) == 1
         assert results[0].success is False
@@ -106,7 +112,7 @@ class TestAgentCoreRun:
         """When ALLOW_AUTOMATED_MUTATIONS is 0 and not dry-run, mutations are blocked."""
         # We use patch for the static constant since monkeypatch.setenv no longer works
         with patch("webhook_agent.constants.ALLOW_AUTOMATED_MUTATIONS", "0"):
-            core = AgentCore(gh_client=MagicMock(), dry_run=False)
+            proc = self._make_processor(dry_run=False)
             ev = {
                 "delivery_id": "test-004",
                 "event_name": "pull_request",
@@ -116,7 +122,7 @@ class TestAgentCoreRun:
                 "repository": {"full_name": "owner/repo"},
                 "raw_payload": {"pull_request": {"number": 1}, "action": "opened"},
             }
-            results = core.run(ev, "owner/repo")
+            results = proc._run_agent(ev, "owner/repo")
             # Check that at least one result shows mutations are disabled by policy
             # (other tools may be executed first due to agent flow, but policy check
             # should eventually produce results blocking mutations)
@@ -133,8 +139,8 @@ class TestAgentCoreRun:
             )
 
     def test_infer_canonical_from_event_data(self):
-        """AgentCore still works when canonical is not explicitly set."""
-        core = AgentCore(gh_client=MagicMock(), dry_run=True)
+        """WebhookProcessor._run_agent still works when canonical is not explicitly set."""
+        proc = self._make_processor(dry_run=True)
         ev = {
             "delivery_id": "test-005",
             "event_name": "pull_request",
@@ -143,7 +149,7 @@ class TestAgentCoreRun:
             "repository": {"full_name": "owner/repo"},
             "raw_payload": {"pull_request": {"number": 1}, "action": "opened"},
         }
-        results = core.run(ev, "owner/repo")
+        results = proc._run_agent(ev, "owner/repo")
         assert len(results) == 1
         assert results[0].success is True
 

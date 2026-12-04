@@ -1,7 +1,9 @@
 #!/bin/bash
 # Clinical Linting, Formatting & Type Checking
 
-VENV_BIN="/home/carly/coding/synced-repos-cgj8702/hannibal/hannibal-hub-agents/.venv/bin"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+VENV_BIN="${REPO_ROOT}/.venv/bin"
 if [ -x "$VENV_BIN/ruff" ]; then
     RUFF="$VENV_BIN/ruff"
     MYPY="$VENV_BIN/mypy"

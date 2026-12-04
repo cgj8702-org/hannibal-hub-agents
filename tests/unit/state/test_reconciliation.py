@@ -81,3 +81,17 @@ def test_reconciliation_claim_ttl_expiration():
     # 3601 seconds later: expired
     assert is_reconciliation_claimed(key, now_ts=t0 + 3601) is False
     assert try_claim_reconciliation(key, now_ts=t0 + 3601) is True
+
+
+def test_reconciliation_uses_monotonic_clock(monkeypatch):
+    import webhook_agent.state.reconciliation as recon
+
+    clock = {"t": 500.0}
+    monkeypatch.setattr(recon.time, "monotonic", lambda: clock["t"])
+
+    key = "owner/repo#104#sha5"
+    assert try_claim_reconciliation(key) is True
+    clock["t"] = 4099.0
+    assert is_reconciliation_claimed(key) is True
+    clock["t"] = 4101.0
+    assert is_reconciliation_claimed(key) is False

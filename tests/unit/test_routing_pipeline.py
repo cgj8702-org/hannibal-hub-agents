@@ -256,7 +256,9 @@ class TestTier1ProgrammaticActions:
             },
         )
         event["canonical"] = "pull_request.synchronize"
-        with patch("webhook_agent.processor.is_base_branch_merge_sync", return_value=True):
+        with patch(
+            "webhook_agent.events.tier1_router.is_base_branch_merge_sync", return_value=True
+        ):
             status = processor._handle_tier_1_programmatic(
                 event, "pull_request.synchronize", "del-sync"
             )
@@ -294,8 +296,8 @@ class TestTier1ProgrammaticActions:
         )
         event["canonical"] = "pull_request.opened"
         with (
-            patch("webhook_agent.processor.is_ci_gate_enabled", return_value=True),
-            patch("webhook_agent.processor.evaluate_ci", return_value=CIState.FAIL),
+            patch("webhook_agent.events.tier1_router.is_ci_gate_enabled", return_value=True),
+            patch("webhook_agent.events.tier1_router.evaluate_ci", return_value=CIState.FAIL),
         ):
             status = processor._handle_tier_1_programmatic(
                 event, "pull_request.opened", "del-ci-fail"
@@ -322,8 +324,11 @@ class TestTier1ProgrammaticActions:
         mock_pr.head.sha = "headsha123"
 
         with (
-            patch("webhook_agent.processor.is_ci_gate_enabled", return_value=False),
-            patch("webhook_agent.processor.last_bot_review_sha", return_value=(True, "headsha123")),
+            patch("webhook_agent.events.tier1_router.is_ci_gate_enabled", return_value=False),
+            patch(
+                "webhook_agent.events.tier1_router.last_bot_review_sha",
+                return_value=(True, "headsha123"),
+            ),
         ):
             status = processor._handle_tier_1_programmatic(event, "pull_request.opened", "del-dup")
             assert status == Tier1Status.TERMINAL
@@ -348,11 +353,17 @@ class TestTier1ProgrammaticActions:
         mock_pr.head.sha = "headsha123"
 
         with (
-            patch("webhook_agent.processor.is_ci_gate_enabled", return_value=True),
-            patch("webhook_agent.processor.evaluate_ci", return_value=CIState.PASS),
-            patch("webhook_agent.processor.last_bot_review_sha", return_value=(False, None)),
+            patch("webhook_agent.events.tier1_router.is_ci_gate_enabled", return_value=True),
+            patch("webhook_agent.events.tier1_router.evaluate_ci", return_value=CIState.PASS),
+            patch(
+                "webhook_agent.events.tier1_router.last_bot_review_sha",
+                return_value=(False, None),
+            ),
             patch("webhook_agent.state.reconciliation.try_claim_reconciliation", return_value=True),
-            patch("webhook_agent.processor.evaluate_dependency_fast_path", return_value=False),
+            patch(
+                "webhook_agent.events.tier1_router.evaluate_dependency_fast_path",
+                return_value=False,
+            ),
         ):
             status = processor._handle_tier_1_programmatic(event, "pull_request.opened", "del-pass")
             assert status == Tier1Status.ADVANCE
@@ -403,14 +414,13 @@ class TestPipelineDispatch:
             patch.object(processor, "_dispatch_tier_2_llm") as mock_tier_2,
         ):
             processor._dispatch_event(event, "pull_request.opened", "del-2")
-            mock_tier_2.assert_called_once_with(event, "pull_request.opened", "del-2")
+            mock_tier_2.assert_called_once_with(event, "pull_request.opened", "del-2", ctx=None)
 
     def test_dispatch_tier_2_skips_when_missing_pr_or_issue_number(
         self, processor: WebhookProcessor
     ) -> None:
         """Events without an associated PR or issue number do not dispatch to AgentCore."""
-        mock_agent = MagicMock()
-        with patch.object(processor, "_get_agent_core", return_value=mock_agent):
+        with patch.object(processor, "_run_agent") as mock_run:
             payload = _base_event(
                 "custom",
                 "action",
@@ -418,4 +428,4 @@ class TestPipelineDispatch:
                 extra_raw={"repository": {"full_name": "cgj8702-org/test-repo"}},
             )
             processor._dispatch_tier_2_llm(payload, "custom.action", "del-123")
-            mock_agent.run.assert_not_called()
+            mock_run.assert_not_called()

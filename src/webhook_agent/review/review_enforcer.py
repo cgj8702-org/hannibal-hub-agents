@@ -1045,14 +1045,17 @@ def _enforce_verdict(
                 if review_obj.verification_verdicts
                 else None
             )
-            survivor_issues = critic_engine.filter_and_verify(parsed_candidates, verdicts=verdicts)
+            crit_survivors, minor_survivors = critic_engine.partition_candidates(
+                parsed_candidates, verdicts=verdicts
+            )
             if not review_obj.critical_issues and not review_obj.minor_suggestions:
-                for issue in survivor_issues:
+                for issue in crit_survivors:
                     tag = severity_governor.govern_severity(issue)
                     if tag in ("[CRITICAL]", "[MAJOR]"):
                         review_obj.critical_issues.append(issue)
                     else:
                         review_obj.minor_suggestions.append(issue)
+                review_obj.minor_suggestions.extend(minor_survivors)
 
         return _finalize_enforced_review(
             review_obj,
@@ -1107,18 +1110,19 @@ def _enforce_verdict(
                                     verdicts[v["finding_id"]] = VerificationVerdict.model_validate(
                                         v
                                     )
-                    survivor_issues = critic_engine.filter_and_verify(
+                    crit_survivors, minor_survivors = critic_engine.partition_candidates(
                         parsed_candidates, verdicts=verdicts
                     )
                     if "critical_issues" not in data and "minor_suggestions" not in data:
                         data = dict(data)
                         data["critical_issues"] = []
                         data["minor_suggestions"] = []
-                        for issue in survivor_issues:
+                        for issue in crit_survivors:
                             if getattr(issue, "severity", None) in ("CRITICAL", "HIGH"):
                                 data["critical_issues"].append(issue)
                             else:
                                 data["minor_suggestions"].append(issue)
+                        data["minor_suggestions"].extend(minor_survivors)
 
                 # Webhook mode is authoritative. The model may return the
                 # initial schema for a synchronize event (or vice versa).

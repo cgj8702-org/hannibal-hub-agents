@@ -107,27 +107,60 @@ def test_compile_pre_audit_dossier_paid_tier_full_files_inclusion(
     assert "#### `src/file_10.py`" not in dossier.dossier_markdown
 
 
-def test_compile_pre_audit_dossier_free_tier_skips_full_files(
+def test_compile_pre_audit_dossier_free_tier_bounds_compact_full_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify free tier does not embed full source file contents."""
+    """Verify free tier embeds up to 3 compact (<=120 line) files under 12KB and excludes large files."""
     monkeypatch.setattr("webhook_agent.analysis.pre_audit_compiler._resolve_tier", lambda: "free")
 
     src_dir = tmp_path / "src"
     src_dir.mkdir(parents=True)
-    f = src_dir / "worker.py"
-    f.write_text("print('hello')", encoding="utf-8")
+    for i in range(4):
+        (src_dir / f"small_{i}.py").write_text(f"def f_{i}():\n    return {i}\n", encoding="utf-8")
+    (src_dir / "too_long.py").write_text("\n".join(["x = 1"] * 130), encoding="utf-8")
 
     env = LocalEnvironment(tmp_path)
     with use_environment(env):
         dossier = compile_pre_audit_dossier(
-            changed_files=["src/worker.py"],
+            changed_files=[
+                "src/too_long.py",
+                "src/small_0.py",
+                "src/small_1.py",
+                "src/small_2.py",
+                "src/small_3.py",
+            ],
             pr_diff_text="",
             event_data={},
         )
 
-    assert dossier.full_files_included == 0
-    assert "Full Source File Context" not in dossier.dossier_markdown
+    assert dossier.full_files_included == 3
+    assert "Full Source File Context (Compact Workspace Mode)" in dossier.dossier_markdown
+    assert "#### `src/small_0.py`" in dossier.dossier_markdown
+    assert "#### `src/too_long.py`" not in dossier.dossier_markdown
+    assert "Evaluated Status`: `PASS`" not in dossier.dossier_markdown
+
+
+def test_compile_pre_audit_dossier_no_pass_priming_on_clean_test_map(tmp_path: Path) -> None:
+    """Clean static test mapping should warn manual inspection is still required instead of printing PASS."""
+    src_dir = tmp_path / "src"
+    tests_dir = tmp_path / "tests"
+    src_dir.mkdir(parents=True)
+    tests_dir.mkdir(parents=True)
+    (src_dir / "mod.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    (tests_dir / "test_mod.py").write_text(
+        "from src.mod import add\ndef test_add():\n    assert add(1, 2) == 3\n",
+        encoding="utf-8",
+    )
+
+    env = LocalEnvironment(tmp_path)
+    with use_environment(env):
+        dossier = compile_pre_audit_dossier(
+            changed_files=["src/mod.py", "tests/test_mod.py"],
+            pr_diff_text="diff --git a/src/mod.py b/src/mod.py\n+    return a + b",
+            event_data={},
+        )
+
+    assert "Evaluated Status`: `PASS`" not in dossier.dossier_markdown
 
 
 def test_compile_pre_audit_dossier_baseline_loader() -> None:

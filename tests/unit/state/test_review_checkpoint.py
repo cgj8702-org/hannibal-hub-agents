@@ -410,3 +410,149 @@ def test_list_resumable_firestore_query():
     resumable = mgr.list_resumable()
     assert len(resumable) == 1
     assert resumable[0]["pr_number"] == 10
+
+
+def test_local_cache_is_bounded_and_evicts_expired_entries():
+    """Verify _local_cache evicts expired entries and enforces max_local_cache cap."""
+    mgr = ReviewCheckpointManager(
+        collection_name="test_checkpoints", sliding_ttl_days=14, max_local_cache=3
+    )
+
+    for i in range(5):
+        mgr.save_checkpoint(
+            repo="owner/repo",
+            pr_number=i,
+            head_sha=f"sha-{i}",
+            canonical="pull_request.opened",
+        )
+
+    assert len(mgr._local_cache) == 3
+    assert _safe_doc_id("owner/repo", 0, "sha-0") not in mgr._local_cache
+    assert _safe_doc_id("owner/repo", 1, "sha-1") not in mgr._local_cache
+    assert _safe_doc_id("owner/repo", 4, "sha-4") in mgr._local_cache
+
+    # Mark an entry expired and verify subsequent write/read prunes it.
+    expired_id = _safe_doc_id("owner/repo", 2, "sha-2")
+    mgr._local_cache[expired_id]["expire_at_ts"] = (
+        datetime.datetime.now(datetime.UTC).timestamp() - 5
+    )
+    assert mgr.get_checkpoint("owner/repo", 2, "sha-2") is None
+    assert expired_id not in mgr._local_cache
+
+
+def test_firestore_write_failures_log_warning_return_false_and_sync_local_cache(caplog):
+    """Firestore write errors log >= WARNING, return False, and still update _local_cache even if uncached."""
+    import logging
+
+    mgr = ReviewCheckpointManager(collection_name="test_checkpoints", sliding_ttl_days=14)
+    mock_db = MagicMock()
+    doc_ref = mock_db.collection.return_value.document.return_value
+    doc_ref.get.return_value = MagicMock(exists=False)
+    doc_ref.set.side_effect = RuntimeError("Firestore unavailable")
+    mgr._db = mock_db
+    mgr._initialized = True
+
+    with caplog.at_level(logging.WARNING):
+        saved = mgr.save_checkpoint(
+            repo="owner/repo",
+            pr_number=50,
+            head_sha="sha50",
+            canonical="pull_request.opened",
+        )
+        assert saved is False
+
+        # Clear local cache to verify mark_rate_limited still updates _local_cache on cache miss.
+        mgr._local_cache.clear()
+        rl_ok = mgr.mark_rate_limited(
+            repo="owner/repo",
+            pr_number=51,
+            head_sha="sha51",
+            error_message="429 quota",
+            retry_after_seconds=30.0,
+        )
+        assert rl_ok is False
+        rl_id = _safe_doc_id("owner/repo", 51, "sha51")
+        assert rl_id in mgr._local_cache
+        assert mgr._local_cache[rl_id]["status"] == "rate_limited"
+
+        # Clear local cache again to verify mark_completed populates/updates _local_cache on cache miss.
+        mgr._local_cache.clear()
+        comp_ok = mgr.mark_completed("owner/repo", 52, "sha52")
+        assert comp_ok is False
+        comp_id = _safe_doc_id("owner/repo", 52, "sha52")
+        assert comp_id in mgr._local_cache
+        assert mgr._local_cache[comp_id]["status"] == "completed"
+
+    warning_records = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warning_records) >= 3
+
+
+def test_naive_expire_at_datetimes_normalized_without_typeerror():
+    """Naive and tz-aware expire_at values must compare without TypeError in get_checkpoint & list_resumable."""
+    mgr = ReviewCheckpointManager(collection_name="test_checkpoints", sliding_ttl_days=14)
+    mock_db = MagicMock()
+    mgr._db = mock_db
+    mgr._initialized = True
+
+    naive_now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
+    expired_doc = MagicMock()
+    expired_doc.exists = True
+    expired_doc.to_dict.return_value = {
+        "repo": "owner/repo",
+        "pr_number": 60,
+        "head_sha": "sha-exp",
+        "status": "rate_limited",
+        "expire_at": naive_now - datetime.timedelta(minutes=5),
+        "resume_after": naive_now - datetime.timedelta(minutes=1),
+    }
+    mock_db.collection.return_value.document.return_value.get.return_value = expired_doc
+    assert mgr.get_checkpoint("owner/repo", 60, "sha-exp") is None
+
+    active_doc = MagicMock()
+    active_doc.to_dict.return_value = {
+        "repo": "owner/repo",
+        "pr_number": 61,
+        "head_sha": "sha-ok",
+        "status": "rate_limited",
+        "expire_at": naive_now + datetime.timedelta(days=1),
+        "resume_after": naive_now - datetime.timedelta(seconds=5),
+    }
+    mock_db.collection.return_value.where.return_value.stream.return_value = [
+        expired_doc,
+        active_doc,
+    ]
+    resumables = mgr.list_resumable()
+    assert len(resumables) == 1
+    assert resumables[0]["pr_number"] == 61
+
+
+def test_build_resume_payload_preserves_canonical_event_installation_and_unique_delivery():
+    """build_resume_payload preserves event_name/action, installation_id, and generates unique delivery_ids."""
+    from webhook_agent.state.review_checkpoint import build_resume_payload
+
+    cp_comment = {
+        "repo": "owner/repo",
+        "pr_number": 80,
+        "head_sha": "sha80",
+        "delivery_id": "orig-80",
+        "sender": "carly",
+        "canonical": "issue_comment.created",
+        "comment_body": "/review /deep",
+        "installation_id": 424242,
+        "attempts": 1,
+    }
+    p1 = build_resume_payload(cp_comment)
+    cp_comment["attempts"] = 2
+    p2 = build_resume_payload(cp_comment)
+
+    assert p1["event_name"] == "issue_comment"
+    assert p1["action"] == "created"
+    assert p1["installation_id"] == 424242
+    assert p1["installation"] == {"id": 424242}
+    assert p1["delivery_id"].startswith("resume-orig-80-")
+    assert p1["delivery_id"] != p2["delivery_id"]
+
+    cp_rr = dict(cp_comment, canonical="pull_request_review_requested")
+    p_rr = build_resume_payload(cp_rr)
+    assert p_rr["event_name"] == "pull_request"
+    assert p_rr["action"] == "review_requested"

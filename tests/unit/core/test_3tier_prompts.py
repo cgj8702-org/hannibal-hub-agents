@@ -37,7 +37,7 @@ def test_static_review_instruction_byte_stability() -> None:
 
 
 def test_static_review_instruction_fluff_free_and_positive_framing() -> None:
-    """Tier 1 instruction must use dense, positive framing, confidence thresholds, and silence by default."""
+    """Tier 1 instruction must require per-file walkthrough and balanced confidence thresholds."""
     inst = build_static_review_instruction()
 
     # Core audit dimensions
@@ -46,11 +46,13 @@ def test_static_review_instruction_fluff_free_and_positive_framing() -> None:
     assert "Security & Secrets" in inst
     assert "Contract Integrity" in inst
 
-    # Grounding & invariant principles
+    # Grounding & invariant principles (no Silence by Default / confidence>=8 self-censorship)
     assert "Diff-First Grounding" in inst
-    assert "Silence by Default" in inst
-    assert "confidence >= 8" in inst
-    assert "non-NIT" in inst
+    assert "Silence by Default" not in inst
+    assert "Severity Is NOT the Filter" in inst
+    assert "Under-reporting real defects is a failure mode" in inst
+    assert "`>= 5` confidence" in inst
+    assert "file_audit_notes" in inst
     assert "CodeReviewResponse" in inst
     assert "SyncReviewResponse" in inst
 

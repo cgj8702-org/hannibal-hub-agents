@@ -10,12 +10,7 @@ from __future__ import annotations
 
 import re
 
-NOT_CHEAP_MARKERS = re.compile(
-    r"\btrace\b|\bassum\w*\b|consider the case|if an attacker|"
-    r"\bsimulat\w*\b|\bimagine\b|run the code|execute\b|another file|"
-    r"\bgrep the repo\b|across (the )?(repo|codebase)",
-    re.IGNORECASE,
-)
+from webhook_agent.review.normalizer import NOT_CHEAP_MARKERS
 
 
 class CheapnessGate:
