@@ -3129,3 +3129,296 @@ def test_abort_agent_execution_skips_finalize_and_mark_completed() -> None:
     mock_submit.assert_not_called()
     mock_mark_done.assert_not_called()
     assert any(r.tool == "skip_closed_pr" and r.success for r in results)
+
+
+def test_rotate_api_key_rebuilds_workflow_app_and_runner(monkeypatch: pytest.MonkeyPatch) -> None:
+    """rotate_api_key must rebuild the Gemini client and ADK Workflow/App/Runner graph."""
+    import asyncio
+
+    from webhook_agent.core.agent_definition import WebhookAgent
+    from webhook_agent.models.model_factory import get_adk_model as real_get_adk_model
+
+    active_key = {"value": "key-initial"}
+    get_model_calls: list[dict[str, Any]] = []
+
+    def _spy_get_adk_model(**kwargs: Any) -> Any:
+        get_model_calls.append(dict(kwargs))
+        return real_get_adk_model(**kwargs)
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "key-initial")
+    with (
+        patch(
+            "webhook_agent.core.agent_definition.get_model_chain",
+            return_value=["gemini-3.5-flash-lite", "gemma-4-31b-it"],
+        ),
+        patch(
+            "webhook_agent.core.agent_definition.get_active_api_key",
+            side_effect=lambda: active_key["value"],
+        ),
+        patch(
+            "webhook_agent.core.agent_definition.get_adk_model",
+            side_effect=_spy_get_adk_model,
+        ),
+    ):
+        agent = WebhookAgent()
+        initial_runner = agent._runner
+        initial_conv_runner = agent._conversational_runner
+        initial_workflow = agent._agent
+        initial_model_instance = agent._runner.app.root_agent.graph.nodes[1].model
+        initial_session_service = agent._session_service
+
+        asyncio.run(
+            agent._session_service.create_session(
+                app_name=agent._app_name,
+                user_id="owner/repo#99",
+                session_id="owner/repo/99",
+                state={"review_critique": "keep-during-rotation"},
+            )
+        )
+
+        # Same or blank key is a no-op and keeps existing runners intact.
+        assert agent.rotate_api_key("key-initial") is False
+        assert agent.rotate_api_key("   ") is False
+        assert agent._runner is initial_runner
+
+        # Rotating to a fresh key rebuilds client, Workflow, App, and both Runners.
+        assert agent.rotate_api_key("key-rotated") is True
+        assert agent._current_api_key == "key-rotated"
+        assert get_model_calls[-1]["api_key"] == "key-rotated"
+        assert agent._runner is not initial_runner
+        assert agent._conversational_runner is not initial_conv_runner
+        assert agent._agent is not initial_workflow
+        assert agent._code_auditor.model is not initial_model_instance
+        assert agent._runner.app.root_agent is agent._agent
+        assert agent._runner.app.root_agent.graph.nodes[1].model is agent._code_auditor.model
+        assert (
+            agent._conversational_runner.app.root_agent.graph.nodes[1].model
+            is agent._conversational_agent.model
+        )
+
+        # Verify session service identity and existing session state are preserved.
+        assert agent._session_service is initial_session_service
+        assert agent._runner.session_service is initial_session_service
+        preserved = asyncio.run(
+            agent._session_service.get_session(
+                app_name=agent._app_name,
+                user_id="owner/repo#99",
+                session_id="owner/repo/99",
+            )
+        )
+        assert preserved is not None
+        assert preserved.state.get("review_critique") == "keep-during-rotation"
+
+
+def test_advance_model_chain_rotates_key_before_marking_depleted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Quota errors must try rotating to a fresh API key before depleting the active model."""
+    from webhook_agent.core.agent_definition import WebhookAgent
+
+    active_key = {"value": "key-tier-1"}
+    monkeypatch.setenv("GOOGLE_API_KEY", "key-tier-1")
+
+    with (
+        patch(
+            "webhook_agent.core.agent_definition.get_model_chain",
+            return_value=["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+        ),
+        patch(
+            "webhook_agent.core.agent_definition.get_active_api_key",
+            side_effect=lambda: active_key["value"],
+        ),
+        patch(
+            "webhook_agent.core.agent_definition._DEPLETED_MODEL_REGISTRY.mark_depleted"
+        ) as mock_mark_depleted,
+    ):
+        agent = WebhookAgent()
+        assert agent._current_model_name == "gemini-3.5-flash-lite"
+        assert agent._current_api_key == "key-tier-1"
+
+        # A fresh key is now active (e.g., tier flip): rotate without depleting the model.
+        active_key["value"] = "key-tier-2"
+        next_model = agent._advance_model_chain(error=RuntimeError("429 RESOURCE_EXHAUSTED"))
+
+        assert next_model == "gemini-3.5-flash-lite"
+        assert agent._current_api_key == "key-tier-2"
+        assert agent._runner.app.root_agent.graph.nodes[1].model is agent._code_auditor.model
+        mock_mark_depleted.assert_not_called()
+
+        # When no fresh key remains and quota hits again, mark depleted and cascade.
+        cascaded_model = agent._advance_model_chain(error=RuntimeError("429 RESOURCE_EXHAUSTED"))
+        mock_mark_depleted.assert_called_once()
+        assert cascaded_model == "gemini-3.1-flash-lite"
+
+
+def test_execute_agent_event_syncs_tier_key_via_rotate_api_key_without_direct_mutation() -> None:
+    """Tier/key change on the same model delegates to rotate_api_key instead of mutating nodes."""
+    mock_agent = _make_mock_execution_agent()
+    mock_agent._current_model_name = "gemini-3.5-flash-lite"
+    mock_agent._current_tier = "free"
+    mock_agent._current_api_key = "free-key"
+    sentinel_model = object()
+    mock_agent._code_auditor = MagicMock(model=sentinel_model)
+    mock_agent.rotate_api_key.return_value = True
+
+    async def _runner_ok(*args: Any, **kwargs: Any) -> None:
+        kwargs["results"].append(
+            MagicMock(
+                tool="review",
+                success=True,
+                detail="tool executed: Formal review submitted",
+                action_result="Formal review submitted",
+            )
+        )
+
+    event_data = _make_pr_audit_event()
+    event_data["tier"] = "paid"
+
+    with (
+        patch(
+            "webhook_agent.core.execution._select_model_for_event",
+            return_value="gemini-3.5-flash-lite",
+        ),
+        patch(
+            "webhook_agent.core.execution.get_active_api_key",
+            return_value="paid-key",
+        ),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.mark_completed"),
+        patch("webhook_agent.core.execution._execute_adk_runner", side_effect=_runner_ok),
+    ):
+        results = execute_agent_event(
+            agent=mock_agent,
+            event_data=event_data,
+            gh_client=MagicMock(),
+            trace_id="trace-key-sync",
+        )
+
+    assert len(results) == 1
+    mock_agent.rotate_api_key.assert_called_once_with("paid-key")
+    mock_agent._switch_model.assert_not_called()
+    assert mock_agent._code_auditor.model is sentinel_model
+
+
+def test_execute_agent_event_rotates_key_on_quota_before_cascading() -> None:
+    """On quota errors, execute_agent_event tries rotate_api_key before _advance_model_chain."""
+    mock_agent = _make_mock_execution_agent()
+    mock_agent._current_model_name = "gemini-3.5-flash-lite"
+    mock_agent._current_tier = "free"
+    mock_agent._current_api_key = "free-key"
+
+    def _rotate_side_effect(new_key: str) -> bool:
+        mock_agent._current_api_key = new_key
+        return True
+
+    mock_agent.rotate_api_key.side_effect = _rotate_side_effect
+
+    active_key = {"value": "free-key"}
+    attempts = 0
+
+    async def _runner_429_then_ok(*args: Any, **kwargs: Any) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            active_key["value"] = "paid-key"
+            raise RuntimeError("429 RESOURCE_EXHAUSTED quota exceeded")
+        kwargs["results"].append(
+            MagicMock(
+                tool="review",
+                success=True,
+                detail="tool executed: Formal review submitted",
+                action_result="Formal review submitted",
+            )
+        )
+
+    with (
+        patch(
+            "webhook_agent.core.execution._select_model_for_event",
+            return_value="gemini-3.5-flash-lite",
+        ),
+        patch(
+            "webhook_agent.core.execution._resolve_tier",
+            return_value="free",
+        ),
+        patch(
+            "webhook_agent.core.execution.get_active_api_key",
+            side_effect=lambda: active_key["value"],
+        ),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.mark_completed"),
+        patch("webhook_agent.core.execution._execute_adk_runner", side_effect=_runner_429_then_ok),
+        patch("webhook_agent.core.execution.asyncio.sleep", new_callable=AsyncMock),
+    ):
+        results = execute_agent_event(
+            agent=mock_agent,
+            event_data=_make_pr_audit_event(),
+            gh_client=MagicMock(),
+            trace_id="trace-rotate-before-deplete",
+        )
+
+    assert attempts == 2
+    assert len(results) == 1
+    mock_agent.rotate_api_key.assert_called_once_with("paid-key")
+    mock_agent._advance_model_chain.assert_not_called()
+
+    # Now verify fallback to _advance_model_chain when no fresh key is available.
+    mock_agent2 = _make_mock_execution_agent()
+    mock_agent2._current_model_name = "gemini-3.5-flash-lite"
+    mock_agent2._current_tier = "free"
+    mock_agent2._current_api_key = "same-key"
+    mock_agent2._advance_model_chain.return_value = "gemini-3.1-flash-lite"
+
+    attempts2 = 0
+
+    async def _runner_429_no_fresh_key(*args: Any, **kwargs: Any) -> None:
+        nonlocal attempts2
+        attempts2 += 1
+        if attempts2 == 1:
+            raise RuntimeError("429 RESOURCE_EXHAUSTED quota exceeded")
+        kwargs["results"].append(
+            MagicMock(
+                tool="review",
+                success=True,
+                detail="tool executed: Formal review submitted",
+                action_result="Formal review submitted",
+            )
+        )
+
+    with (
+        patch(
+            "webhook_agent.core.execution._select_model_for_event",
+            return_value="gemini-3.5-flash-lite",
+        ),
+        patch("webhook_agent.core.execution._resolve_tier", return_value="free"),
+        patch("webhook_agent.core.execution.get_active_api_key", return_value="same-key"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.mark_completed"),
+        patch(
+            "webhook_agent.core.execution._execute_adk_runner",
+            side_effect=_runner_429_no_fresh_key,
+        ),
+        patch("webhook_agent.core.execution.asyncio.sleep", new_callable=AsyncMock),
+    ):
+        results2 = execute_agent_event(
+            agent=mock_agent2,
+            event_data=_make_pr_audit_event(),
+            gh_client=MagicMock(),
+            trace_id="trace-cascade-when-no-key",
+        )
+
+    assert attempts2 == 2
+    assert len(results2) == 1
+    mock_agent2.rotate_api_key.assert_not_called()
+    mock_agent2._advance_model_chain.assert_called_once()
