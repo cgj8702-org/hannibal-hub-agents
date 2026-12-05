@@ -121,8 +121,12 @@ async def before_agent_callback(callback_context: CallbackContext) -> None:
     reset_guardrail_state(callback_context.state)
 
     callback_context.state["tools_executed"] = []
+    callback_context.state["investigated_files"] = []
+    callback_context.state["search_queries"] = []
     if isinstance(callback_context.state, dict):
         callback_context.state.pop("user:tools_executed", None)
+        callback_context.state.pop("user:investigated_files", None)
+        callback_context.state.pop("user:search_queries", None)
     agent_name = getattr(callback_context, "agent_name", None) or getattr(
         getattr(callback_context, "agent", None), "name", "unknown_agent"
     )
@@ -626,6 +630,118 @@ def _format_tool_args_for_logging(args: dict[str, Any], max_val_len: int = 120) 
     return formatted
 
 
+_CODE_SOURCE_EXTENSIONS = (".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".java")
+_TEST_PATH_PREFIXES = ("tests/", "test/", "testing/", "fixtures/", "test_fixtures/")
+
+
+def _normalize_repo_path(path: Any) -> str:
+    """Normalize a repository-relative file path for investigation coverage comparison."""
+    if not isinstance(path, str):
+        return ""
+    norm = path.strip().replace("\\", "/")
+    if norm.startswith("./"):
+        norm = norm[2:]
+    if norm.startswith(("a/", "b/")):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
+def _is_source_code_path(norm_path: str) -> bool:
+    """Return True when ``norm_path`` targets non-test source code requiring full inspection."""
+    if not norm_path:
+        return False
+    lower = norm_path.lower()
+    if not lower.endswith(_CODE_SOURCE_EXTENSIONS):
+        return False
+    filename = lower.rsplit("/", 1)[-1]
+    if any(lower.startswith(p) or f"/{p}" in lower for p in _TEST_PATH_PREFIXES):
+        return False
+    return not (
+        filename.startswith("test_")
+        or filename.endswith(("_test.py", "test_.py", ".test.ts", ".test.js", "conftest.py"))
+    )
+
+
+def _state_has_key(state: Any, key: str) -> bool:
+    """Safely check key presence across dict and ADK State objects."""
+    if hasattr(state, "to_dict"):
+        return key in state.to_dict()
+    try:
+        return key in state
+    except TypeError:
+        return False
+
+
+def _check_investigation_coverage(state: Any) -> str | None:
+    """Return a corrective error message if code-audit exploration is incomplete, else None."""
+    investigative_tools = {"read_file", "search_files"}
+    tools_executed = state.get("tools_executed") or state.get("user:tools_executed") or []
+    if not any(t in investigative_tools for t in tools_executed):
+        return (
+            "Mandatory Investigation Gate: You cannot submit a code review before actively exploring the repository. "
+            "Use `search_files` or `read_file` to inspect callers, contract boundaries, "
+            "and related test suites across the repository before submitting your review."
+        )
+
+    has_tracked_coverage = any(
+        _state_has_key(state, k)
+        for k in (
+            "investigated_files",
+            "user:investigated_files",
+            "search_queries",
+            "user:search_queries",
+        )
+    )
+    if not has_tracked_coverage:
+        return None
+
+    changed_raw = (
+        state.get("deterministic_changed_files")
+        or state.get("user:deterministic_changed_files")
+        or []
+    )
+    changed_code: list[str] = []
+    seen_code: set[str] = set()
+    for raw_path in changed_raw:
+        norm = _normalize_repo_path(raw_path)
+        if _is_source_code_path(norm) and norm not in seen_code:
+            seen_code.add(norm)
+            changed_code.append(norm)
+
+    if not changed_code:
+        return None
+
+    raw_investigated = state.get("investigated_files") or state.get("user:investigated_files") or []
+    investigated_set = {
+        _normalize_repo_path(p) for p in raw_investigated if _normalize_repo_path(p)
+    }
+    search_queries = list(state.get("search_queries") or state.get("user:search_queries") or [])
+
+    required_reads = min(len(changed_code), 3)
+    read_changed = [p for p in changed_code if p in investigated_set]
+    unread_changed = [p for p in changed_code if p not in investigated_set]
+    has_cross_file_check = bool(search_queries) or any(p not in seen_code for p in investigated_set)
+
+    gaps: list[str] = []
+    if len(read_changed) < required_reads:
+        gaps.append(
+            f"read remaining modified source file(s) with `read_file` "
+            f"({len(read_changed)}/{required_reads} inspected; missing: {', '.join(unread_changed[:5])})"
+        )
+    if not has_cross_file_check:
+        gaps.append(
+            "verify cross-file callers, usages, or tests using `search_files` "
+            "or `read_file` on a related test/caller file"
+        )
+
+    if gaps:
+        return (
+            "Mandatory Investigation Gate: Active investigation is incomplete for this code PR. "
+            f"Before submitting your review, please: {'; and '.join(gaps)}."
+        )
+    return None
+
+
 async def before_tool_callback(
     tool: BaseTool, args: dict[str, Any], tool_context: ToolContext
 ) -> dict[str, Any] | None:
@@ -659,20 +775,12 @@ async def before_tool_callback(
                 "Issues may only be created during authorized issue triage or discussion workflows."
             }
 
-    # Mandatory Investigation Gate: block review tool if code audit has not used investigative tools yet
+    # Mandatory Investigation Gate: enforce changed-source and cross-file inspection on code audits
     if tool.name in review_tools and (
         tool_context.state.get("is_code_audit") or tool_context.state.get("user:is_code_audit")
     ):
-        # Code audit investigation requires deep code inspection via read_file or search_files.
-        # list_dir alone is layout reconnaissance and does not satisfy the code investigation requirement.
-        investigative_tools = {"read_file", "search_files"}
-        tools_executed = (
-            tool_context.state.get("tools_executed")
-            or tool_context.state.get("user:tools_executed")
-            or []
-        )
-        has_investigated = any(t in investigative_tools for t in tools_executed)
-        if not has_investigated:
+        gate_error = _check_investigation_coverage(tool_context.state)
+        if gate_error is not None:
             repo = (
                 tool_context.state.get("repo_full_name")
                 or tool_context.state.get("user:repo_full_name")
@@ -697,13 +805,7 @@ async def before_tool_callback(
                     }
                 },
             )
-            return {
-                "error": (
-                    "Mandatory Investigation Gate: You cannot submit a code review before actively exploring the repository. "
-                    "Use `search_files` or `read_file` to inspect callers, contract boundaries, "
-                    "and related test suites across the repository before submitting your review."
-                )
-            }
+            return {"error": gate_error}
 
     # Universal Pydantic input validation gate
     from pydantic import ValidationError
@@ -742,13 +844,26 @@ async def before_tool_callback(
                 )
             }
 
-    # Track executed tools in session state for downstream audit gates
+    # Track executed tools and inspected paths/queries in session state for downstream audit gates
     tools_executed = tool_context.state.setdefault("tools_executed", [])
     if isinstance(tools_executed, list):
         if tool.name not in tools_executed:
             tools_executed.append(tool.name)
     elif isinstance(tools_executed, set):
         tools_executed.add(tool.name)
+
+    if tool.name == "read_file" and isinstance(args, dict):
+        norm_file = _normalize_repo_path(args.get("file_path"))
+        if norm_file:
+            inv_files = tool_context.state.setdefault("investigated_files", [])
+            if isinstance(inv_files, list) and norm_file not in inv_files:
+                inv_files.append(norm_file)
+    elif tool.name == "search_files" and isinstance(args, dict):
+        pattern_val = str(args.get("pattern") or "").strip()
+        if pattern_val:
+            queries = tool_context.state.setdefault("search_queries", [])
+            if isinstance(queries, list) and pattern_val not in queries:
+                queries.append(pattern_val)
 
     logger.debug("🔧 [Tool Executing] %s (args=%s)", tool.name, _format_tool_args_for_logging(args))
     return None

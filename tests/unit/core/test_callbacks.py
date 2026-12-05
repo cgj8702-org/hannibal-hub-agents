@@ -26,12 +26,20 @@ async def test_before_agent_callback() -> None:
     ctx.state = {
         "tools_executed": ["read_file", "search_files"],
         "user:tools_executed": ["read_file"],
+        "investigated_files": ["src/a.py"],
+        "user:investigated_files": ["src/b.py"],
+        "search_queries": ["verify_secret"],
+        "user:search_queries": ["old_query"],
     }
     await before_agent_callback(ctx)
     assert "active_tier" in ctx.state
     assert ctx.state["active_tier"] in ("free", "paid")
     assert ctx.state["tools_executed"] == []
     assert "user:tools_executed" not in ctx.state
+    assert ctx.state["investigated_files"] == []
+    assert "user:investigated_files" not in ctx.state
+    assert ctx.state["search_queries"] == []
+    assert "user:search_queries" not in ctx.state
 
 
 @pytest.mark.anyio
@@ -964,3 +972,120 @@ async def test_before_tool_callback_blocks_list_dir_only_code_review() -> None:
     assert res is not None
     assert "error" in res
     assert "Mandatory Investigation Gate" in res["error"]
+
+
+@pytest.mark.anyio
+async def test_before_tool_callback_enforces_multi_file_coverage_and_cross_file_check() -> None:
+    """Code audits must inspect modified source files and verify cross-file callers/tests."""
+    from unittest.mock import MagicMock
+
+    from webhook_agent.core.callbacks import before_tool_callback
+    from webhook_agent.core.policy import Mode
+
+    ctx = MagicMock()
+    ctx.state = {
+        "agent_mode": Mode.FORMAL_AUDIT,
+        "is_code_audit": True,
+        "tools_executed": [],
+        "investigated_files": [],
+        "search_queries": [],
+        "deterministic_changed_files": ["src/a.py", "src/b.py", "src/c.py", "tests/unit/test_a.py"],
+    }
+
+    search_tool = MagicMock()
+    search_tool.name = "search_files"
+    assert await before_tool_callback(search_tool, {"pattern": "verify_secret"}, ctx) is None
+
+    submit_tool = MagicMock()
+    submit_tool.name = "submit_initial_review"
+
+    # Only search_files ran — 0/3 modified source files read -> blocked
+    valid_submit_args = {"pr_number": 42, "report": {}}
+    blocked_search_only = await before_tool_callback(submit_tool, valid_submit_args, ctx)
+    assert blocked_search_only is not None
+    assert "0/3 inspected" in blocked_search_only["error"]
+
+    # Reading 1 of 3 modified source files is still insufficient
+    read_tool = MagicMock()
+    read_tool.name = "read_file"
+    assert await before_tool_callback(read_tool, {"file_path": "./src/a.py"}, ctx) is None
+    blocked_partial = await before_tool_callback(submit_tool, valid_submit_args, ctx)
+    assert blocked_partial is not None
+    assert "1/3 inspected" in blocked_partial["error"]
+    assert "src/b.py" in blocked_partial["error"]
+
+    # Read remaining two modified source files -> search_queries + 3/3 reads satisfies gate
+    assert await before_tool_callback(read_tool, {"file_path": "src/b.py"}, ctx) is None
+    assert await before_tool_callback(read_tool, {"file_path": "src/c.py"}, ctx) is None
+    assert await before_tool_callback(submit_tool, valid_submit_args, ctx) is None
+
+
+@pytest.mark.anyio
+async def test_before_tool_callback_requires_cross_file_check_after_reading_changed_files() -> None:
+    """Reading only the modified source files without search_files or external file is blocked."""
+    from unittest.mock import MagicMock
+
+    from webhook_agent.core.callbacks import before_tool_callback
+    from webhook_agent.core.policy import Mode
+
+    ctx = MagicMock()
+    ctx.state = {
+        "agent_mode": Mode.FORMAL_AUDIT,
+        "is_code_audit": True,
+        "tools_executed": ["read_file"],
+        "investigated_files": ["src/a.py", "src/b.py"],
+        "search_queries": [],
+        "deterministic_changed_files": ["src/a.py", "src/b.py"],
+    }
+
+    submit_tool = MagicMock()
+    submit_tool.name = "submit_initial_review"
+    valid_submit_args = {"pr_number": 42, "report": {}}
+    blocked = await before_tool_callback(submit_tool, valid_submit_args, ctx)
+    assert blocked is not None
+    assert "cross-file callers" in blocked["error"]
+
+    # Inspecting an external test/caller file satisfies the cross-file requirement
+    read_tool = MagicMock()
+    read_tool.name = "read_file"
+    assert await before_tool_callback(read_tool, {"file_path": "tests/unit/test_a.py"}, ctx) is None
+    assert await before_tool_callback(submit_tool, valid_submit_args, ctx) is None
+
+
+@pytest.mark.anyio
+async def test_before_tool_callback_caps_required_reads_at_three_and_allows_docs_only_pr() -> None:
+    """Required source reads are capped at 3 for large PRs; test/doc PRs allow single search."""
+    from unittest.mock import MagicMock
+
+    from webhook_agent.core.callbacks import before_tool_callback
+    from webhook_agent.core.policy import Mode
+
+    submit_tool = MagicMock()
+    submit_tool.name = "submit_initial_review"
+
+    large_ctx = MagicMock()
+    large_ctx.state = {
+        "agent_mode": Mode.FORMAL_AUDIT,
+        "is_code_audit": True,
+        "tools_executed": ["read_file", "search_files"],
+        "investigated_files": ["src/f1.py", "src/f2.py", "src/f3.py"],
+        "search_queries": ["caller_fn"],
+        "deterministic_changed_files": [f"src/f{i}.py" for i in range(1, 6)],
+    }
+    assert (
+        await before_tool_callback(submit_tool, {"pr_number": 42, "report": {}}, large_ctx) is None
+    )
+
+    docs_only_ctx = MagicMock()
+    docs_only_ctx.state = {
+        "agent_mode": Mode.FORMAL_AUDIT,
+        "is_code_audit": True,
+        "tools_executed": ["search_files"],
+        "investigated_files": [],
+        "search_queries": ["docs_ref"],
+        "deterministic_changed_files": ["README.md", "tests/unit/test_foo.py"],
+    }
+    assert (
+        await before_tool_callback(submit_tool, {"pr_number": 42, "report": {}}, docs_only_ctx)
+        is None
+    )

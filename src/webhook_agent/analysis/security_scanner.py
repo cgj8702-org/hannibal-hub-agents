@@ -36,6 +36,18 @@ RE_UNREDACTED_LOG_KEYWORDS = re.compile(
     r"(?:raw\s+unsanitized|unsanitized\s+model|raw\s+model\s+payload|unredacted\s+(?:secret|payload|token|data)|raw\s+payload)",
     re.IGNORECASE,
 )
+RE_AUTH_VERIFIER_FUNC = re.compile(
+    r"(?:verify|check|validate|authenticate|authorize|match|compare|_auth)",
+    re.IGNORECASE,
+)
+RE_SECRET_SYMBOL = re.compile(
+    r"(?:secret|token|sig(?:nature)?|digest|hmac|bearer|api_?key|apikey|pass(?:word|code|phrase)|cred(?:ential)?|nonce|mac\b|expected)",
+    re.IGNORECASE,
+)
+RE_NON_SECRET_METRIC = re.compile(
+    r"(?:_count|count_|_tokens|tokens_|claim_token|token_limit|max_tokens|token_budget|cache_key|key_alias)",
+    re.IGNORECASE,
+)
 
 EXEMPT_PATH_PREFIXES: tuple[str, ...] = (
     "tests/",
@@ -169,24 +181,33 @@ class _SecurityPatternVisitor(ast.NodeVisitor):
         self.findings: list[SecurityFinding] = []
         self._env_check_depth = 0
         self._sanitizer_func_depth = 0
+        self._func_name_stack: list[str] = []
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         name_lower = node.name.lower()
         is_sanitizer = any(kw in name_lower for kw in ("sanitiz", "redact", "mask"))
+        self._func_name_stack.append(node.name)
         if is_sanitizer:
             self._sanitizer_func_depth += 1
-        self.generic_visit(node)
-        if is_sanitizer:
-            self._sanitizer_func_depth -= 1
+        try:
+            self.generic_visit(node)
+        finally:
+            if is_sanitizer:
+                self._sanitizer_func_depth -= 1
+            self._func_name_stack.pop()
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
         name_lower = node.name.lower()
         is_sanitizer = any(kw in name_lower for kw in ("sanitiz", "redact", "mask"))
+        self._func_name_stack.append(node.name)
         if is_sanitizer:
             self._sanitizer_func_depth += 1
-        self.generic_visit(node)
-        if is_sanitizer:
-            self._sanitizer_func_depth -= 1
+        try:
+            self.generic_visit(node)
+        finally:
+            if is_sanitizer:
+                self._sanitizer_func_depth -= 1
+            self._func_name_stack.pop()
 
     def visit_If(self, node: ast.If) -> None:
         test_str = ast.unparse(node.test)
@@ -205,6 +226,81 @@ class _SecurityPatternVisitor(ast.NodeVisitor):
             self._check_logging_call(node)
             self._check_regex_call(node)
         self.generic_visit(node)
+
+    @staticmethod
+    def _is_trivial_literal_or_metric(expr: ast.expr) -> bool:
+        """Return True for constants, len/type calls, or token/claim counters."""
+        if isinstance(expr, ast.Constant):
+            return True
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+            if expr.func.id in ("len", "type", "isinstance", "int", "float", "bool"):
+                return True
+        return bool(RE_NON_SECRET_METRIC.search(ast.unparse(expr)))
+
+    @staticmethod
+    def _calls_digest_method(expr: ast.expr) -> bool:
+        return (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Attribute)
+            and expr.func.attr in ("hexdigest", "digest")
+        )
+
+    @staticmethod
+    def _calls_strip(expr: ast.expr) -> bool:
+        return (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Attribute)
+            and expr.func.attr == "strip"
+        )
+
+    def visit_Compare(self, node: ast.Compare) -> None:
+        if (
+            not self.is_exempt
+            and len(node.ops) == 1
+            and isinstance(node.ops[0], (ast.Eq, ast.NotEq))
+        ):
+            self._check_secret_equality(node)
+        self.generic_visit(node)
+
+    def _check_secret_equality(self, node: ast.Compare) -> None:
+        left = node.left
+        right = node.comparators[0]
+        if self._is_trivial_literal_or_metric(left) or self._is_trivial_literal_or_metric(right):
+            return
+
+        current_func = self._func_name_stack[-1] if self._func_name_stack else ""
+        in_auth_verifier = bool(
+            current_func
+            and RE_AUTH_VERIFIER_FUNC.search(current_func)
+            and RE_SECRET_SYMBOL.search(current_func)
+        )
+        has_digest_call = self._calls_digest_method(left) or self._calls_digest_method(right)
+        if not (in_auth_verifier or has_digest_call):
+            return
+
+        comp_str = ast.unparse(node)
+        uses_strip = self._calls_strip(left) or self._calls_strip(right)
+        strip_note = (
+            " Applying `.strip()` before comparison can also let whitespace inputs match an empty expected secret."
+            if uses_strip
+            else ""
+        )
+        self.findings.append(
+            SecurityFinding(
+                tool="bandit",
+                rule_id="security:timing_unsafe_secret_compare",
+                file_path=self.file_path,
+                line_number=node.lineno,
+                severity="MEDIUM",
+                confidence="SUSPECTED",
+                description=(
+                    f"Non-constant-time equality comparison in secret/signature check: '{comp_str[:80]}'. "
+                    f"Use `hmac.compare_digest` and guard non-empty expected secrets.{strip_note}"
+                ),
+                code_snippet=comp_str[:100],
+                is_exempt=False,
+            )
+        )
 
     def _check_logging_call(self, node: ast.Call) -> None:
         func_str = ast.unparse(node.func)
