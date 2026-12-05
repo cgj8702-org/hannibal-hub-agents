@@ -10,7 +10,7 @@ import logging
 import re
 from dataclasses import dataclass
 
-logger = logging.getLogger("webhook_agent.lockfile_validator")
+logger = logging.getLogger("webhook_agent.analysis.lockfile_validator")
 
 # Supported dependency lockfiles and configuration manifests
 DEPENDENCY_FILES = {

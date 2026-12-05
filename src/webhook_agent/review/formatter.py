@@ -307,23 +307,25 @@ def clamp_verdict(mechanical_verdict: str, llm_verdict: str | None) -> str:
     return mechanical_verdict
 
 
-def calculate_strict_verdict(review: CodeReviewResponse) -> str:
+def calculate_strict_verdict(review: CodeReviewResponse, *, emit_log: bool = True) -> str:
     """Calculate PR review verdict mechanically from structured issues, scorecard, and invariants."""
     # Hard blocker: any critical issue or failing scorecard dimension -> REQUEST_CHANGES
     if len(review.critical_issues) > 0:
-        logger.info(
-            "Mechanical verdict: REQUEST_CHANGES (%d critical issues)",
-            len(review.critical_issues),
-        )
+        if emit_log:
+            logger.info(
+                "Mechanical verdict: REQUEST_CHANGES (%d critical issues)",
+                len(review.critical_issues),
+            )
         return "REQUEST_CHANGES"
 
     for sc in getattr(review, "scorecard", []) or []:
         sc_status = (getattr(sc, "status", "") or "").upper()
         if sc_status == "FAIL":
-            logger.info(
-                "Mechanical verdict: REQUEST_CHANGES (scorecard dimension failed: %s)",
-                sc.dimension,
-            )
+            if emit_log:
+                logger.info(
+                    "Mechanical verdict: REQUEST_CHANGES (scorecard dimension failed: %s)",
+                    sc.dimension,
+                )
             return "REQUEST_CHANGES"
 
     has_unverified_or_warning = False
@@ -331,11 +333,12 @@ def calculate_strict_verdict(review: CodeReviewResponse) -> str:
         sc_status = (getattr(sc, "status", "") or "").upper()
         if sc_status in ("WARN", "UNKNOWN", "ERROR"):
             has_unverified_or_warning = True
-            logger.info(
-                "Scorecard dimension has unverified or warning status (%s): %s",
-                sc_status,
-                sc.dimension,
-            )
+            if emit_log:
+                logger.info(
+                    "Scorecard dimension has unverified or warning status (%s): %s",
+                    sc_status,
+                    sc.dimension,
+                )
 
     if getattr(review, "verdict", None) == "REQUEST_CHANGES":
         return "REQUEST_CHANGES"
@@ -352,7 +355,7 @@ def calculate_strict_verdict(review: CodeReviewResponse) -> str:
     return "APPROVE"
 
 
-def calculate_sync_verdict(review: SyncReviewResponse) -> str:
+def calculate_sync_verdict(review: SyncReviewResponse, *, emit_log: bool = True) -> str:
     """Calculate sync re-review verdict mechanically from resolutions, new issues, and scorecard."""
     unresolved_critical = [
         r
@@ -360,19 +363,21 @@ def calculate_sync_verdict(review: SyncReviewResponse) -> str:
         if r.status == "UNRESOLVED" and getattr(r, "category", "CRITICAL") == "CRITICAL"
     ]
     if unresolved_critical or len(review.critical_issues) > 0:
-        logger.debug(
-            "Sync verdict: REQUEST_CHANGES (unresolved_critical=%d, critical=%d)",
-            len(unresolved_critical),
-            len(review.critical_issues),
-        )
+        if emit_log:
+            logger.debug(
+                "Sync verdict: REQUEST_CHANGES (unresolved_critical=%d, critical=%d)",
+                len(unresolved_critical),
+                len(review.critical_issues),
+            )
         return "REQUEST_CHANGES"
 
     for sc in getattr(review, "scorecard", []) or []:
         sc_status = (getattr(sc, "status", "") or "").upper()
         if sc_status == "FAIL":
-            logger.debug(
-                "Sync verdict: REQUEST_CHANGES (scorecard dimension failed: %s)", sc.dimension
-            )
+            if emit_log:
+                logger.debug(
+                    "Sync verdict: REQUEST_CHANGES (scorecard dimension failed: %s)", sc.dimension
+                )
             return "REQUEST_CHANGES"
 
     # Any unresolved non-critical resolution (SUGGESTION or RISK) strictly blocks APPROVE!
@@ -387,11 +392,12 @@ def calculate_sync_verdict(review: SyncReviewResponse) -> str:
         sc_status = (getattr(sc, "status", "") or "").upper()
         if sc_status in ("WARN", "UNKNOWN", "ERROR"):
             has_unverified_or_warning = True
-            logger.info(
-                "Sync scorecard dimension has unverified or warning status (%s): %s",
-                sc_status,
-                sc.dimension,
-            )
+            if emit_log:
+                logger.info(
+                    "Sync scorecard dimension has unverified or warning status (%s): %s",
+                    sc_status,
+                    sc.dimension,
+                )
 
     if getattr(review, "verdict", None) == "REQUEST_CHANGES":
         return "REQUEST_CHANGES"

@@ -217,3 +217,67 @@ def test_extract_item_id_variants() -> None:
         "head_commit": {"message": "routine chore update with no PR"},
     }
     assert _extract_item_id(no_pr_raw) is None
+
+
+def test_webhook_processor_logs_canonical_event_and_executed_model(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify completed/action telemetry preserve canonical event and post-cascade executed model."""
+    monkeypatch.setenv("ENABLE_AUTOMATIC_PR_REVIEWS", "1")
+    processor = WebhookProcessor()
+
+    mock_result = ActionResult(
+        tool="submit_initial_review",
+        success=True,
+        detail="Submitted review",
+        action_result={"result": "Submitted review"},
+    )
+    payload: dict[str, object] = {
+        "event_name": "pull_request",
+        "action": "opened",
+        "delivery_id": "del-canon-model",
+        "repository": {"full_name": "test-org/test-repo"},
+        "raw_payload": {
+            "pull_request": {"number": 597, "state": "open", "head": {"sha": "deadbeef1234"}},
+            "repository": {"full_name": "test-org/test-repo"},
+            "sender": {"login": "test-user"},
+        },
+    }
+
+    def _fake_plan_and_execute(
+        event_data: dict[str, object], **_kwargs: object
+    ) -> list[ActionResult]:
+        event_data["executed_model"] = "gemini-3.1-flash-lite"
+        event_data["executed_tier"] = "paid"
+        return [mock_result]
+
+    with (
+        patch("webhook_agent.processor.load_cached_token", return_value=MagicMock(token="fake")),
+        patch("webhook_agent.processor.Github"),
+        patch("webhook_agent.processor.WebhookAgent") as mock_core_cls,
+        patch(
+            "webhook_agent.events.tier1_router.evaluate_ci", return_value=MagicMock(value="pass")
+        ),
+        patch("webhook_agent.events.tier1_router.last_bot_review_sha", return_value=(False, None)),
+        caplog.at_level(logging.DEBUG),
+    ):
+        mock_agent = MagicMock()
+        mock_agent.plan_and_execute.side_effect = _fake_plan_and_execute
+        mock_core_cls.return_value = mock_agent
+
+        processor.process_event(payload, ci_verified=True)
+
+    started_records = [r for r in caplog.records if "Webhook processing started" in r.getMessage()]
+    action_records = [r for r in caplog.records if "Agent action [OK]" in r.getMessage()]
+    completed_records = [
+        r for r in caplog.records if "Webhook processing completed" in r.getMessage()
+    ]
+    assert len(started_records) == 1
+    assert len(action_records) == 1
+    assert len(completed_records) == 1
+    assert started_records[0].json_fields["event"] == "pull_request.opened"
+    assert action_records[0].json_fields["event"] == "pull_request.opened"
+    assert completed_records[0].json_fields["event"] == "pull_request.opened"
+    assert action_records[0].json_fields["model"] == "gemini-3.1-flash-lite"
+    assert completed_records[0].json_fields["model"] == "gemini-3.1-flash-lite"
+    assert completed_records[0].json_fields["tier"] == "paid"

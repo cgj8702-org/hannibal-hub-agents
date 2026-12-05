@@ -444,9 +444,9 @@ def _finalize_enforced_review(
             grounded_res = verify_resolutions(review_obj.resolutions, diff_for_grounding)
             review_obj.resolutions = [SyncResolutionItem.model_validate(r) for r in grounded_res]
 
-        enforced_verdict = calculate_sync_verdict(review_obj)
+        enforced_verdict = calculate_sync_verdict(review_obj, emit_log=False)
     else:
-        enforced_verdict = calculate_strict_verdict(review_obj)
+        enforced_verdict = calculate_strict_verdict(review_obj, emit_log=False)
 
     if diff_for_grounding:
         is_code_pr = _diff_touches_python(diff_for_grounding)

@@ -134,33 +134,47 @@ async def before_agent_callback(callback_context: CallbackContext) -> None:
     )
 
 
+def _resolve_fallback_default_model() -> str:
+    """Resolve the active default model name without relying on stale hardcoded versions."""
+    try:
+        from webhook_agent.models.model_chain import get_active_model
+
+        return get_active_model()
+    except ImportError:
+        return "gemini-3.5-flash-lite"
+
+
+def _extract_agent_model_name(callback_context: CallbackContext) -> str | None:
+    """Extract string model identifier from callback_context.agent when available."""
+    agent_obj = getattr(callback_context, "agent", None)
+    agent_model = getattr(agent_obj, "model", None) if agent_obj else None
+    if isinstance(agent_model, str) and agent_model.strip():
+        return agent_model.strip()
+    if agent_model is not None:
+        inner_model = getattr(agent_model, "model", None)
+        if isinstance(inner_model, str) and inner_model.strip():
+            return inner_model.strip()
+    return None
+
+
 async def before_model_callback(
     callback_context: CallbackContext, llm_request: LlmRequest
 ) -> LlmResponse | None:
     """Execute pre-flight token metering, dynamic model TPM chunking, and rate limit waiting."""
     _check_pr_closed_short_circuit(callback_context.state)
-    active_tier = callback_context.state.get("active_tier") or _resolve_tier()
-    try:
-        from webhook_agent.models.model_chain import get_active_model
-
-        default_model = get_active_model()
-    except ImportError:
-        default_model = "gemini-3.8-flash"
+    active_tier = (
+        callback_context.state.get("active_tier")
+        or callback_context.state.get("user:active_tier")
+        or _resolve_tier()
+    )
     target_model = getattr(llm_request, "model", None)
-    if not target_model and hasattr(callback_context, "agent"):
-        agent_obj = getattr(callback_context, "agent", None)
-        agent_model = getattr(agent_obj, "model", None) if agent_obj else None
-        if isinstance(agent_model, str) and agent_model.strip():
-            target_model = agent_model.strip()
-        elif agent_model is not None:
-            inner_model = getattr(agent_model, "model", None)
-            if isinstance(inner_model, str) and inner_model.strip():
-                target_model = inner_model.strip()
+    if not (isinstance(target_model, str) and target_model.strip()):
+        target_model = _extract_agent_model_name(callback_context)
     if not target_model:
         target_model = (
             callback_context.state.get("active_model")
             or callback_context.state.get("user:active_model")
-            or default_model
+            or _resolve_fallback_default_model()
         )
 
     input_text = ""
@@ -427,10 +441,18 @@ async def after_model_callback(
     cache_meta = getattr(llm_response, "cache_metadata", None)
     active_cache_name = getattr(cache_meta, "cache_name", None) if cache_meta else None
 
+    raw_resp_model = getattr(llm_response, "model_version", None)
+    resp_model = (
+        raw_resp_model.strip()
+        if isinstance(raw_resp_model, str) and raw_resp_model.strip()
+        else None
+    )
     target_model = (
         callback_context.state.get("active_model")
         or callback_context.state.get("user:active_model")
-        or "gemini-3"
+        or resp_model
+        or _extract_agent_model_name(callback_context)
+        or _resolve_fallback_default_model()
     )
     repo = (
         callback_context.state.get("repo_full_name")
@@ -551,16 +573,13 @@ async def after_model_callback(
     )
 
     if total_tokens > 0:
-        target_model = callback_context.state.get("active_model")
-        if not target_model:
-            try:
-                from webhook_agent.models.model_chain import get_active_model
-
-                target_model = get_active_model()
-            except ImportError:
-                target_model = "gemini-3.8-flash"
+        record_model = (
+            callback_context.state.get("active_model")
+            or callback_context.state.get("user:active_model")
+            or target_model
+        )
         record_kwargs: dict[str, Any] = {
-            "model": target_model,
+            "model": record_model,
             "actual_tokens": int(total_tokens),
         }
         if cached_tokens:
@@ -667,11 +686,12 @@ async def before_tool_callback(
                 or ""
             )
             logger.info(
-                "🛑 [Investigation Gate] Blocked premature review() tool call on code PR without prior investigation.",
+                "🛑 [Investigation Gate] Blocked premature %s() tool call on code PR without prior investigation.",
+                tool.name,
                 extra={
                     "json_fields": {
                         "event_type": "investigation_gate_blocked",
-                        "tool": "review",
+                        "tool": tool.name,
                         "repo": repo,
                         "item_id": item_id,
                     }

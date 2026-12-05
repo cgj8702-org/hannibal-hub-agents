@@ -161,13 +161,22 @@ def evaluate_dependency_fast_path(
                     analyzed_sha=str((pr_data.get("head") or {}).get("sha") or ""),
                     model_name="deterministic",
                 )
-                logger.info(
-                    "⚡ Fast-Path: Deterministically approved dependency PR %s#%s: %s (submitted=%s)",
-                    repo_name,
-                    pr_number,
-                    status_msg,
-                    submitted,
-                )
+                if submitted:
+                    logger.info(
+                        "⚡ Fast-Path: Deterministically approved dependency PR %s#%s: %s (submitted=%s)",
+                        repo_name,
+                        pr_number,
+                        status_msg,
+                        submitted,
+                    )
+                else:
+                    logger.info(
+                        "⚡ Fast-Path: Dependency PR %s#%s skipped formal review submission: %s (submitted=%s)",
+                        repo_name,
+                        pr_number,
+                        status_msg,
+                        submitted,
+                    )
                 return True
             else:
                 logger.info(

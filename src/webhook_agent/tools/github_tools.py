@@ -505,6 +505,36 @@ def get_missing_scorecard_dimensions(scorecard: Sequence[Any]) -> list[str]:
     return missing
 
 
+def _extract_active_model_name(ctx: Context, state_dict: dict[str, Any]) -> str | None:
+    """Resolve the live model name executed for this tool call, preferring post-cascade state."""
+    raw_agent = getattr(ctx, "agent", None)
+    if raw_agent is not None:
+        current_name = getattr(raw_agent, "_current_model_name", None)
+        if isinstance(current_name, str) and current_name.strip():
+            return current_name.strip()
+
+    for state_key in ("active_model", "user:active_model"):
+        cand = state_dict.get(state_key)
+        if isinstance(cand, str) and cand.strip():
+            return cand.strip()
+
+    if raw_agent is not None:
+        agent_model = getattr(raw_agent, "model", None)
+        if isinstance(agent_model, str) and agent_model.strip():
+            return agent_model.strip()
+        if agent_model is not None:
+            inner_model = getattr(agent_model, "model", None)
+            if isinstance(inner_model, str) and inner_model.strip():
+                return inner_model.strip()
+
+    for legacy_key in ("model_name", "user:model_name", "model", "user:model"):
+        cand = state_dict.get(legacy_key)
+        if isinstance(cand, str) and cand.strip():
+            return cand.strip()
+
+    return None
+
+
 def review(
     ctx: Context,
     pr_number: int,
@@ -1070,21 +1100,7 @@ def review(
             if cb and has_review_slash_command(cb):
                 is_forced = True
 
-        active_model: str | None = None
-        raw_agent = getattr(ctx, "agent", None)
-        if raw_agent is not None and hasattr(raw_agent, "_current_model_name"):
-            cand = getattr(raw_agent, "_current_model_name", None)
-            if isinstance(cand, str) and cand.strip():
-                active_model = cand.strip()
-        if not active_model:
-            cand = (
-                state_dict.get("model_name")
-                or state_dict.get("user:model_name")
-                or state_dict.get("model")
-                or state_dict.get("user:model")
-            )
-            if isinstance(cand, str) and cand.strip():
-                active_model = cand.strip()
+        active_model = _extract_active_model_name(ctx, state_dict)
 
         result, _submitted = _submit_formal_review(
             pr,

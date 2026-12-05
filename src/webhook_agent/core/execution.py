@@ -639,6 +639,24 @@ def _has_meaningful_writeback(results: list[ActionResult] | None) -> bool:
     return False
 
 
+def _resolve_session_active_model(session: Any, fallback: str | None = None) -> str | None:
+    """Resolve the active model recorded in ADK session state, falling back to ``fallback``."""
+    state = getattr(session, "state", None)
+    if state is not None:
+        state_dict = (
+            state.to_dict()
+            if hasattr(state, "to_dict")
+            else (state if isinstance(state, dict) else {})
+        )
+        for key in ("active_model", "user:active_model", "model_name", "user:model_name"):
+            val = state_dict.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    if isinstance(fallback, str) and fallback.strip():
+        return fallback.strip()
+    return None
+
+
 def execute_agent_event(
     agent: WebhookAgent,
     event_data: dict[str, Any],
@@ -1005,6 +1023,15 @@ def execute_agent_event(
 
         for attempt in range(_MAX_RETRIES):
             try:
+                current_model = getattr(agent, "_current_model_name", None)
+                if isinstance(current_model, str) and current_model.strip():
+                    clean_model = current_model.strip()
+                    deterministic_state["model_name"] = clean_model
+                    deterministic_state["active_model"] = clean_model
+                current_tier_val = getattr(agent, "_current_tier", None) or active_tier
+                if isinstance(current_tier_val, str) and current_tier_val.strip():
+                    deterministic_state["active_tier"] = current_tier_val.strip()
+
                 if user_message.parts and hasattr(user_message.parts[0], "text"):
                     user_message.parts[0].text = base_prompt_text
                 active_runner = (
@@ -1109,6 +1136,7 @@ def execute_agent_event(
                 user_state_map["issue_number"] = pr_number
                 user_state_map["active_tier"] = active_tier
                 user_state_map["active_model"] = agent._current_model_name
+                user_state_map["model_name"] = agent._current_model_name
                 user_state_map["sender"] = sender_login
                 user_state_map["review_mode"] = (
                     "sync" if canonical == "pull_request.synchronize" else "initial"
@@ -1339,6 +1367,9 @@ def execute_agent_event(
     def _finalize_results() -> None:
         if rate_limited or fatal_error is not None or post_writeback_error or short_circuited:
             return
+        executed_model = _resolve_session_active_model(
+            final_session, getattr(agent, "_current_model_name", None)
+        )
         review_submission_tools = {"review", "submit_initial_review", "submit_sync_review"}
         has_review_action = any(r.tool in review_submission_tools and r.success for r in results)
 
@@ -1391,7 +1422,7 @@ def execute_agent_event(
                     force=is_explicit_review,
                     comment_body=comment_body,
                     is_pr=is_pr_context,
-                    model_name=agent._current_model_name,
+                    model_name=executed_model,
                 )
         elif policy.mode != Mode.FORMAL_AUDIT and not is_comment_reconciliation:
             _post_conversational_reply(
@@ -1402,7 +1433,7 @@ def execute_agent_event(
                 trace_id=trace_id,
                 results=results,
                 state_reply=_fresh_session_reply(final_session, prior_state),
-                model_name=agent._current_model_name,
+                model_name=executed_model,
             )
 
     async def _execute_with_workspace() -> None:
@@ -1517,7 +1548,17 @@ def execute_agent_event(
                 await _run()
                 _finalize_results()
 
-    run_in_bg_loop(_execute_with_workspace())
+    try:
+        run_in_bg_loop(_execute_with_workspace())
+    finally:
+        resolved_final_model = _resolve_session_active_model(
+            final_session, getattr(agent, "_current_model_name", None)
+        )
+        if isinstance(resolved_final_model, str) and resolved_final_model.strip():
+            event_data["executed_model"] = resolved_final_model.strip()
+        resolved_final_tier = getattr(agent, "_current_tier", None) or active_tier
+        if isinstance(resolved_final_tier, str) and resolved_final_tier.strip():
+            event_data["executed_tier"] = resolved_final_tier.strip()
 
     if not results:
         logger.info(

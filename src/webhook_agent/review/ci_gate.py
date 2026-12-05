@@ -22,7 +22,7 @@ from typing import Any
 
 from webhook_agent.constants import DEFAULT_REVIEW_WAIT_FOR_CI
 
-logger = logging.getLogger("webhook_agent.ci_gate")
+logger = logging.getLogger("webhook_agent.review.ci_gate")
 
 # Events that start an automatic review and are therefore subject to the gate.
 GATED_EVENTS = frozenset(

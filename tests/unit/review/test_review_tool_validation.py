@@ -1222,3 +1222,25 @@ def test_tool_input_schemas_typed_review_inputs() -> None:
     }
     validated_sync = SubmitSyncReviewInput.model_validate(raw_sync)
     assert validated_sync.pr_number == 888
+
+
+def test_extract_active_model_name_prefers_live_state_over_stale_model_name() -> None:
+    """_extract_active_model_name must prefer active_model and live LlmAgent model over stale model_name."""
+    from types import SimpleNamespace
+
+    from webhook_agent.tools.github_tools import _extract_active_model_name
+
+    # Sub-agent LlmAgent has .model wrapper while stale deterministic state has model_name
+    ctx = MagicMock()
+    ctx.agent = SimpleNamespace(model=SimpleNamespace(model="gemini-3.1-flash-lite"))
+    state_dict = {
+        "active_model": "gemini-3.1-flash-lite",
+        "model_name": "gemini-3.5-flash-lite",
+    }
+    assert _extract_active_model_name(ctx, state_dict) == "gemini-3.1-flash-lite"
+
+    # Without active_model in state, fall back to live sub-agent model rather than stale model_name
+    assert (
+        _extract_active_model_name(ctx, {"model_name": "gemini-3.5-flash-lite"})
+        == "gemini-3.1-flash-lite"
+    )
