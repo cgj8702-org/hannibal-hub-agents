@@ -760,7 +760,7 @@ def test_agent_plugins_iteration_and_guardrail_budget() -> None:
     from webhook_agent.core.agent_definition import WebhookAgent
 
     agent = WebhookAgent(dry_run=True)
-    assert agent._app.plugins[0].max_turns == 10
+    assert agent._app.plugins[0].max_turns == 20
     assert agent._app.plugins[0].max_tool_calls == 25
     assert agent._app.plugins[1].no_progress_window == 4
 
