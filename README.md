@@ -5,7 +5,7 @@
 [![Python 3.13](https://img.shields.io/badge/python-3.13-blue.svg)](https://www.python.org/downloads/release/python-3130/)
 [![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://github.com/astral-sh/uv)
 
-A unified, event-driven service that handles GitHub webhooks via a serverless router, queues event processing asynchronously using **Google Cloud Pub/Sub**, and runs an agentic workflow powered by **Gemini 3.8 / 3.5 / 3.1 Flash**, **Google GenAI**, and **Google ADK** to safely orchestrate GitHub repository reviews, review-thread collaboration, and proactive PR hygiene sweeps.
+A unified, event-driven service that handles GitHub webhooks via a serverless router, queues event processing asynchronously using **Google Cloud Pub/Sub**, and runs an agentic workflow powered by **Gemini models**, **Google GenAI**, and **Google ADK** to safely orchestrate code audits, review-thread collaboration, and proactive PR hygiene sweeps.
 
 ---
 
@@ -25,18 +25,19 @@ flowchart TD
     Worker -->|"Instant 👀 Reaction (0-Token)"| GH_React["GitHub Comment Reaction"]
     Worker -->|"Stateless Pre-Review Check"| CIGate["CI Status Gate (review/ci_gate.py)"]
     Worker -->|"Ephemeral Sandbox Setup"| Sandbox["PR Workspace Sandbox (environment/)"]
-    Worker -->|"Deterministic Pre-Audit"| PreAudit["Symbol Graph, Test Impact & Diff Filter (analysis/)"]
+    Worker -->|"Deterministic Pre-Audit"| PreAudit["Pre-Audit Compiler & Scanners (analysis/pre_audit_compiler.py)"]
     Worker -->|"Audit Claim Check"| Reconcile["Reconciliation & Idempotency (state/)"]
     Worker -->|"Optional Checkpoint Resume"| Resume["Resume Sweep (ENABLE_REVIEW_RESUME=1)"]
     
-    Worker -->|"ADK Workflow Evaluation"| ADKWorkflow["ADK Workflow Runner (google.adk.workflow.Workflow)"]
-    ADKWorkflow -->|"Investigation Gate"| Gate{"Code Explored?"}
-    Gate -->|"No"| Block["Block Premature Review & Prompt Tool Investigation"]
+    Worker -->|"ADK App Runner"| ADKRunner["ADK App & LlmAgent Runner (core/agent_definition.py)"]
+    ADKRunner -->|"Coverage Investigation Gate"| Gate{"Modified Files + Cross-File Checked?"}
+    Gate -->|"No"| Block["Block Premature Review & Prompt Further Exploration"]
     Gate -->|"Yes"| Policy{"Mutations Allowed by Policy?"}
-    Policy -->|"Yes"| Exec["Execute Typed Tool Actions (submit_initial_review / submit_sync_review)"]
+    Policy -->|"Yes"| Exec["Typed Review Submission (submit_initial_review / submit_sync_review)"]
+    Exec -->|"Critic, Grounding & Clamp"| Enforcer["Verdict Enforcer & Calibration (review/review_enforcer.py)"]
     Policy -->|"No / Dry Run"| Log["Log Planned Actions"]
     
-    Exec -->|"Writeback"| GH_Write["GitHub Comments, Formal Reviews, Issues"]
+    Enforcer -->|"Writeback"| GH_Write["GitHub Comments, Formal Reviews, Issues"]
 ```
 
 ---
@@ -55,9 +56,10 @@ flowchart TD
 │       ├── deploy.yml       # Automated CI/CD deployment to VM via IAP SSH ($GITHUB_SHA pinned)
 │       └── stale-branch-sweep.yml # Scheduled sweep pruning stale merged/closed branches
 ├── .githooks/pre-commit     # Tracked commit gate (lint, format, typecheck on staged Python)
-├── assets/                  # Static assets and model registries
+├── assets/                  # Static assets, vendor rate-limit PDFs (gitignored), & model registries
 │   └── registries/          # Gemini model specs and capabilities (gemini_models.json)
-├── dev/                     # Developer tools (rate limits, fixture recording, token analysis)
+├── data/                    # Parsed Free & Paid tier rate-limit JSON reports (auto-generated)
+├── dev/                     # Developer tools (model_sync.py, rate_limit_parser.py, fixture recording)
 ├── docs/                    # Canonical architectural & operational documentation
 │   ├── CHECKPOINT_RESUME.md # PR review resume & checkpoint mechanics
 │   ├── EVENT_POLICY.md      # Event policy resolution & action gating documentation
@@ -74,14 +76,18 @@ flowchart TD
 │   └── install-git-hooks.sh       # Pre-commit hook installer for lint & type validation
 ├── src/
 │   ├── webhook_agent/       # Core Webhook Orchestrator Package (hatchling editable package)
-│   │   ├── analysis/        # Deterministic pre-audits (symbol graph, test impact, diff filter, lockfile, security scanner)
-│   │   ├── core/            # ADK WebhookAgent, prompts, execution engine, event policy, callbacks, & plugins
+│   │   ├── analysis/        # Pre-audit compiler & scanners (AST, architecture, concurrency, dependency tree, diff filter, lockfile, loop, security, symbol graph, tautology, test impact)
+│   │   ├── assets/          # Bundled runtime mirror of registries/gemini_models.json
+│   │   ├── core/            # ADK WebhookAgent, App plugins, prompts, execution engine, event policy, sanitizer, & callbacks
 │   │   ├── environment/     # Local & ephemeral PR workspace sandboxes (path_under_root containment)
+│   │   ├── events/          # Tier-1 webhook normalization, filtering, and routing (event_filter.py, tier1_router.py)
 │   │   ├── github/          # GitHub App auth, credentials caching, bot identity, PR context, thread resolver
-│   │   ├── models/          # Dynamic model chains, rate limiters, depleted-model registry, & factory
-│   │   ├── review/          # Structured Pydantic review schemas, verdict enforcer, grounding, AST/CI gates, formatting
+│   │   ├── models/          # Dynamic model chains, rate limiters, depleted-model registry, secret manager, & factory
+│   │   ├── review/          # Typed schemas, hunter/critic calibration, citation grounding, verdict enforcer, AST/CI gates, formatting, & writeback policy
 │   │   ├── state/           # Review checkpoints (14d sliding TTL), audit reconciliation, circuit breaker, & idempotency
-│   │   ├── tools/           # Model-callable typed tools (GitHub API, typed reviews, search, sandbox AST analysis)
+│   │   ├── telemetry/       # Structured JSON Cloud Logging formatter & context helpers
+│   │   ├── tools/           # Model-callable typed tools (GitHub API, typed reviews, search, sandbox AST & diff analysis)
+│   │   ├── commands.py      # Slash command parsing helpers
 │   │   ├── worker.py        # Pub/Sub subscriber entry point and sequential pull / sweep loop
 │   │   ├── processor.py     # Event routing, deduplication, fast-paths, prefetch, & agent delegation
 │   │   ├── constants.py     # Centralized infrastructure constants and dynamic env-var defaults
@@ -92,7 +98,7 @@ flowchart TD
 ├── tests/
 │   ├── eval/                # Continuous quality evaluation datasets & configs
 │   ├── fixtures/            # Sample webhook payloads & review event fixtures
-│   └── unit/                # Domain-mirrored unit test suite (analysis, core, environment, github, models, review, router, state, tools)
+│   └── unit/                # Domain-mirrored unit test suite (analysis, core, environment, events, github, models, review, router, state, tools)
 ├── main.py                  # Distributed process manager entry point
 ├── pyproject.toml           # Editable package specification (hatchling build-system) & pytest config
 └── README.md                # Repository documentation
@@ -117,8 +123,9 @@ The project includes built-in strategies to maximize context efficiency, elimina
 2. **Ephemeral PR Workspace Sandboxing (`ENABLE_PR_WORKSPACE=1`)**:
    - Clones the PR head commit into an isolated sandbox container with strict `path_under_root` boundary checks, eliminating VM host disk bleed and ensuring `read_file`, `list_dir`, and AST tools inspect the exact commit being reviewed.
 
-3. **Mandatory Investigation Gate**:
-   - Strictly blocks premature review tool calls on code PRs until the agent has actively inspected the repository using `search_files` or `read_file`.
+3. **Coverage-Aware Mandatory Investigation Gate**:
+   - Multi-turn exploration is enforced for all code reviews (single-turn code review bypasses have been removed).
+   - `before_tool_callback` blocks `submit_initial_review` until the agent inspects modified source files (`min(len(changed_code), 3)`) via `read_file` **and** runs at least one cross-file verification (`search_files` or reading a related caller/test file).
 
 4. **Typed ADK Review Tools (`submit_initial_review` / `submit_sync_review`)**:
    - Replaces fragile JSON string double-serialization (`review(body: str)`) with direct Pydantic model arguments (`CodeReviewResponse`, `SyncReviewResponse`), leveraging native OpenAPI 3.0 schema generation and argument validation in Google ADK.
@@ -128,11 +135,14 @@ The project includes built-in strategies to maximize context efficiency, elimina
    - Review tools (`submit_initial_review`, `submit_sync_review`, `review`) are locked to `FORMAL_AUDIT` mode.
 
 6. **Tier-Aware Model Chains & 503 Failover**:
-   - Dynamically cascades models per request: primary `gemini-3.1-flash-lite` on Free Tier (500 RPD / 250k TPM) and `gemini-3.5-flash` on Paid Tier (150k RPD / 4M TPM), escalating to `gemini-3.8-flash` on heavy diffs or explicit `/deep` / `/audit` commands.
-   - Quarantines server overload / `503 UNAVAILABLE` errors in a cross-process depleted registry (`120s` cooldown) and advances to the next model in the fallback chain after a brief `0.5s` backoff, while preserving full 429 rate limit backoff.
+   - Dynamically cascades models per request using `WEBHOOK_TIER` (`free` vs `paid`) and `gemini_models.json` (covering Gemini 3.x, Gemini 4, and Gemma 4):
+     - **Free Tier (`250k` TPM):** Defaults to high-RPD `gemini-3.5-flash-lite` / `gemini-3.1-flash-lite` (`500` RPD), falls back through `gemini-3.7/3.6/3.5-flash` (`20` RPD) and `2.5` models, escalates `/deep` / `/audit` / `/reason` commands to `gemini-3.8-flash`, and token-gates Gemma 4 (`<= 10k` tokens).
+     - **Paid Tier (`4M` / `2M` TPM):** Routes formal PR audits to `gemini-3.5-flash` (`2M` TPM / `10k` RPD) and lightweight/heavy-burst fallback through `gemini-3.1-flash-lite` / `gemini-3.5-flash-lite` (`4M` TPM / `150k` RPD), escalating >50k-token diffs to `gemini-3.8-flash` and `/deep` / `/audit` / `/reason` commands to `gemini-2.5-pro`.
+   - Quarantines server overload / `503 UNAVAILABLE` errors in a cross-process depleted registry (`120s` cooldown) and advances to the next model in the fallback chain after a brief `0.5s` backoff, while preserving full 429 rate-limit backoff.
 
-7. **Deterministic Pre-Audits & Audit Reconciliation**:
-   - Pre-audits symbol dependencies, test coverage impacts, and diff filters before invoking the agent.
+7. **Deterministic Pre-Audits, Anti-Rubberstamping Calibration & Reconciliation**:
+   - `PreAuditCompiler` (`analysis/pre_audit_compiler.py`) runs concurrent AST, architecture, concurrency, loop-termination, symbol-graph, test-impact, and security scans (catching timing-unsafe `==` / `.strip()` secret comparisons, secret-pattern relaxations, and unredacted payload logging).
+   - `review/hunter/`, `review/critic/`, `review/grounding/`, and `review_enforcer.py` validate citations, govern finding confidence, and clamp verdicts mechanically (`calculate_strict_verdict` / `clamp_verdict`) so `FAIL`/`WARN`/`UNKNOWN` scorecards or unverified claims cannot be approved as `APPROVE`.
    - Enforces in-flight audit reconciliation claims (`state/reconciliation.py`) and idempotency checks (`state/review_idempotency.py`) to prevent duplicate reviews across concurrent webhook deliveries.
 
 8. **Stateless CI Gate (`review/ci_gate.py`)**:
@@ -162,7 +172,10 @@ Key runtime switches and defaults:
 | `ALLOW_AUTOMATED_MUTATIONS` | `1` | Master policy gate for automated writeback actions (comments, formal reviews). |
 | `REVIEW_WAIT_FOR_CI` | `1` | Hold automatic reviews until every CI check on the PR head commit is green (`1` = enabled, `0` = review immediately). |
 | `ENABLE_AUTOMATIC_PR_REVIEWS` | `1` | Review opened/synchronized PRs automatically once CI is green (`0` = require manual `/review` triggers). |
-| `ENABLE_REVIEW_RESUME` | `0` | Enable periodic background sweep resuming paused review checkpoints. |
+| `AUTO_TRIAGE_NEW_ISSUES` | `0` | Automatically triage newly opened GitHub issues (`1` = enabled, `0` = require explicit trigger). |
+| `MAX_AUDITOR_LLM_CALLS` | `15` | Maximum LLM turns/tool-loop calls per ADK runner invocation (`ADK_MAX_LLM_CALLS` fallback). |
+| `ENABLE_REVIEW_RESUME` | `0` | Enable periodic background sweep resuming paused review checkpoints (`ENABLE_REVIEW_CHECKPOINT=1` to persist checkpoints). |
+| `ENABLE_REVIEW_IDEMPOTENCY` | `0` | Enable Firestore-backed PR review claim deduplication across deliveries (`ENABLE_FIRESTORE_REGISTRY=0` controls durable depleted-model tracking). |
 | `REVIEW_RESUME_INTERVAL_SECONDS` | `60` | Interval in seconds between checkpoint resume sweeps. |
 | `WEBHOOK_TIER` | `free` | Active model tier (`free` or `paid`), determining Gemini model cascade and API keys. |
 | `ENABLE_DYNAMIC_MODEL_ROUTING` | `1` | Enable dynamic cascade routing and depleted model tracking across providers. |
@@ -220,6 +233,15 @@ uv run pytest --tb=short -q
 ```bash
 uv run python main.py
 ```
+
+### Syncing Model Registries & Quotas
+Refresh `gemini_models.json` from live `models.list()` and parse Google AI Studio rate-limit PDFs (`assets/`) into `data/`:
+
+```bash
+uv run python dev/model_sync.py pipeline
+```
+
+See [docs/MODEL_CHAIN.md](docs/MODEL_CHAIN.md) for tier resolution, fallback order, and quota limits.
 
 ### VM Deployment & Service Management
 The production worker runs on GCE VM `hannibal-hub-free` in project `chatbot-project-hannibal`:
