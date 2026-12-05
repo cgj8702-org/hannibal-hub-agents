@@ -64,7 +64,7 @@ def test_system_instruction_contains_anti_rubberstamping_directive() -> None:
     """SYSTEM_INSTRUCTION must explicitly direct auditor to actively challenge failure modes."""
     assert "Adversarial Scrutiny (Anti-Rubberstamping Standard)" in SYSTEM_INSTRUCTION
     assert "Do NOT assume code is correct or rubberstamp PRs" in SYSTEM_INSTRUCTION
-    assert "actively test boundary conditions" in SYSTEM_INSTRUCTION
+    assert "actively test boundary conditions" in SYSTEM_INSTRUCTION.lower()
 
 
 def test_static_review_instruction_contains_loop_and_boundary_guards() -> None:
@@ -101,9 +101,9 @@ def test_system_instruction_clause_group_1_pruned() -> None:
 
 
 def test_system_instruction_clause_group_2_pruned() -> None:
-    """SYSTEM_INSTRUCTION diff grounding section is streamlined since filter_echo_suggestions enforces echo filtering."""
+    """SYSTEM_INSTRUCTION aligns diff grounding with 1-hop repository verification and prunes echo repetition."""
     assert (
-        "Findings must target directly observable defects or concrete code improvements anchored to visible diff lines."
+        "Findings must target concrete defects observable in the diff or verified via 1-hop repository inspection"
         in SYSTEM_INSTRUCTION
     )
     assert (
@@ -376,3 +376,49 @@ def test_build_user_message_renders_diff_scope_and_budget() -> None:
     assert "up to ~3 concrete issue(s)" in text
     assert "uv.lock (lockfile)" in text
     assert "file_audit_notes" in text
+
+
+def test_prompts_composed_without_contradictions_and_cover_all_sections() -> None:
+    """Prompt blocks are composed into STATIC_REVIEW_INSTRUCTION and align across initial/sync/late rounds."""
+    from webhook_agent.core.prompts import (
+        THE_FILTER_OBSERVABLE_AT_LINE,
+        UNTRUSTED_INPUT_GUARD,
+        WHAT_TO_HUNT,
+        build_transient_turn_content,
+    )
+
+    assert WHAT_TO_HUNT in STATIC_REVIEW_INSTRUCTION
+    assert THE_FILTER_OBSERVABLE_AT_LINE in STATIC_REVIEW_INSTRUCTION
+    assert UNTRUSTED_INPUT_GUARD in STATIC_REVIEW_INSTRUCTION
+    assert "multi-hop dependency tracing, drop it" not in THE_FILTER_OBSERVABLE_AT_LINE
+
+    for required in (
+        "risks_and_edge_cases",
+        "verified_invariants",
+        "semantic_invariants",
+        "unverified_claims",
+        "context_gaps",
+        "Late-Round Exception",
+    ):
+        assert required in STATIC_REVIEW_INSTRUCTION
+
+    # Sync round > 2 reconciles Late-Round Blocker Narrowing in both directive and reminder
+    sync_round3 = build_transient_turn_content(
+        {
+            "canonical": "pull_request.synchronize",
+            "sender": {"login": "dev"},
+            "raw_payload": {
+                "pull_request": {"number": 50, "title": "Fix"},
+                "previous_bot_reviews": [],
+                "prior_reviews_had_findings": False,
+                "review_round_number": 3,
+                "pr_diff": "+x = 1",
+                "changed_files": ["src/a.py"],
+            },
+        }
+    )
+    assert "supersedes Section 3b `minor_suggestions` rules" in sync_round3
+    assert "respecting Late-Round Blocker Narrowing (`[]`) as round > 2 is active" in sync_round3
+    assert "submit_sync_review" in sync_round3
+    assert "risks_and_edge_cases" in sync_round3
+    assert "context_gaps" in sync_round3
