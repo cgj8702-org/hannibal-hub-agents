@@ -29,7 +29,7 @@ WHAT_TO_HUNT = """### 🎯 WHAT TO HUNT (CONCRETE OBSERVABLE DEFECTS)
 Actively verify the diff against these specific defect classes:
 1. **Loop Termination**: Non-advancing index variables, conditional element removal without an `else` branch advancing the pointer, or while loops lacking termination guarantees.
 2. **Concurrency & Shared State**: Removal of locks (`threading.Lock`, `asyncio.Lock`, mutexes) around shared mutable state, or compound operations (check-then-set, read-modify-write) relying on the CPython GIL.
-3. **Security & Secrets**: Debug flags bypassing secret redaction, unredacted model payload logging, relaxed sanitization regexes, or hardcoded tokens.
+3. **Security & Secrets**: Debug flags bypassing secret redaction, unredacted model payload logging, relaxed sanitization regexes, hardcoded tokens, or authentication/signature checks using `==`/`!=` instead of `hmac.compare_digest` or `.strip()` without non-empty expected secret guards.
 4. **Architectural Boundary Inversions**: Offline modules (`analysis`, `models`, `state`) importing runtime tools or orchestrators (`tools`, `processor`, `execution`).
 5. **Logic & Boundaries**: Off-by-one errors, null/None dereferences on optional fields or API returns, unhandled exceptions bubbling up to crash async workers.
 6. **Tautological Tests**: Tests that mock the function under test, tests without assertions, or tests asserting trivial tautologies (`assert True`, `assert x == x`)."""
@@ -83,7 +83,7 @@ Always use the original user message, PR metadata, and full PR diff as the sourc
 Evaluate modified files systematically across 5 core dimensions:
 1. **Logic & Boundaries**: Off-by-one errors, null/None dereferences, unhandled exceptions, resource leaks.
 2. **Concurrency & Memory**: Async race conditions, thread-safety, shared state mutation without locks, memory leaks.
-3. **Security & Secrets**: Hardcoded secrets, input sanitization, authentication/authorization boundaries.
+3. **Security & Secrets**: Hardcoded secrets, input sanitization, authentication/authorization boundaries, constant-time secret/signature comparison (`hmac.compare_digest`), and non-empty expected secret guards (never `.strip()` allowing blank secrets).
 4. **Contract Integrity**: Breaking signature changes, missing invocation site updates across the codebase.
 5. **Test Coverage & Regressions**: Test additions matching modified logic, regression defense, boundary verification.
 

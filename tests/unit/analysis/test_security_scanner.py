@@ -373,3 +373,67 @@ def test_security_scanner_exempts_test_directory_from_patterns() -> None:
     assert len(report.proven_findings()) == 0
     item = evaluate_security_integrity(report)
     assert item.status == "PASS"
+
+
+def test_security_scanner_flags_timing_unsafe_secret_compare_and_strip() -> None:
+    """Detect non-constant-time == and .strip() comparisons inside auth verifiers."""
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory() as tmpdir:
+        repo = Path(tmpdir)
+        target = repo / "router" / "auth.py"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            "import hashlib\n\n"
+            "def verify_bearer_secret(provided: str, expected: str) -> bool:\n"
+            "    return provided.strip() == expected.strip()\n\n"
+            "def verify_webhook_signature(payload: bytes, sig: str) -> bool:\n"
+            "    return hashlib.sha256(payload).hexdigest() == sig\n",
+            encoding="utf-8",
+        )
+
+        scanner = SecurityScanner(repo_root=repo)
+        report = scanner.scan(diff_text="", changed_files=["router/auth.py"])
+
+        timing_findings = [
+            f for f in report.findings if f.rule_id == "security:timing_unsafe_secret_compare"
+        ]
+        assert len(timing_findings) == 2
+        assert all(f.severity == "MEDIUM" for f in timing_findings)
+        assert all(f.confidence == "SUSPECTED" for f in timing_findings)
+        assert ".strip()" in timing_findings[0].description
+
+        item = evaluate_security_integrity(report)
+        assert item.dimension == "Security & Secrets"
+        assert item.status == "WARN"
+        assert "security:timing_unsafe_secret_compare" in item.notes
+
+
+def test_security_scanner_allows_compare_digest_and_non_secret_equality() -> None:
+    """Constant-time hmac.compare_digest and non-secret equality checks must not trigger warnings."""
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory() as tmpdir:
+        repo = Path(tmpdir)
+        target = repo / "src" / "auth.py"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            "import hmac\n\n"
+            "def verify_bearer_secret(provided: str, expected: str) -> bool:\n"
+            "    if not expected:\n"
+            "        return False\n"
+            "    return hmac.compare_digest(provided, expected)\n\n"
+            "def get_shared_genai_client(api_key: str, current_key: str) -> bool:\n"
+            "    return api_key == current_key\n\n"
+            "def record_actual_tokens(token_history: list[tuple[int, int]], net_tokens: int) -> bool:\n"
+            "    return token_history[-1][1] == net_tokens\n",
+            encoding="utf-8",
+        )
+
+        scanner = SecurityScanner(repo_root=repo)
+        report = scanner.scan(diff_text="", changed_files=["src/auth.py"])
+        assert report.findings == []
+        item = evaluate_security_integrity(report)
+        assert item.status == "PASS"
