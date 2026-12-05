@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -21,6 +22,7 @@ from webhook_agent.core.loop_helpers import run_in_bg_loop
 from webhook_agent.core.policy import Mode, resolve_event_policy
 from webhook_agent.environment import pr_workspace, use_environment
 from webhook_agent.models.model_chain import (
+    _DEPLETED_MODEL_REGISTRY,
     _is_transient_error,
     _select_model_for_event,
 )
@@ -44,6 +46,14 @@ logger = logging.getLogger("webhook_agent.core.execution")
 _MAX_RETRIES = int(
     os.environ.get("PRIMARY_MODEL_MAX_RETRIES") or os.environ.get("GEMMA_MODEL_MAX_RETRIES") or "10"
 )
+# Per-model retry budget: max attempts on a single model before cascading to the next.
+_MAX_MODEL_ATTEMPTS = int(os.environ.get("MAX_MODEL_ATTEMPTS") or "3")
+# Per-event retry budget: max total attempts across all models before giving up.
+_MAX_EVENT_ATTEMPTS = int(os.environ.get("MAX_AGENT_EVENT_ATTEMPTS") or "8")
+# Jittered exponential backoff: base * 2^attempt + uniform(0, jitter*base), capped.
+_BACKOFF_BASE = float(os.environ.get("AGENT_BACKOFF_BASE") or "1.0")
+_BACKOFF_MAX = float(os.environ.get("AGENT_BACKOFF_MAX") or "30.0")
+_BACKOFF_JITTER = float(os.environ.get("AGENT_BACKOFF_JITTER") or "0.5")
 
 
 def _is_quota_exceeded_error(
@@ -1031,7 +1041,8 @@ def execute_agent_event(
             else ""
         )
 
-        for attempt in range(_MAX_RETRIES):
+        model_attempts = 0
+        for attempt in range(_MAX_EVENT_ATTEMPTS):
             try:
                 current_model = getattr(agent, "_current_model_name", None)
                 if isinstance(current_model, str) and current_model.strip():
@@ -1041,6 +1052,32 @@ def execute_agent_event(
                 current_tier_val = getattr(agent, "_current_tier", None) or active_tier
                 if isinstance(current_tier_val, str) and current_tier_val.strip():
                     deterministic_state["active_tier"] = current_tier_val.strip()
+
+                # Circuit breaker: skip any model currently marked depleted.
+                if _DEPLETED_MODEL_REGISTRY.is_depleted(agent._current_model_name):
+                    logger.warning(
+                        "🚫 Circuit breaker: model %s is depleted; cascading before attempt %d/%d (trace: %s)",
+                        agent._current_model_name,
+                        attempt + 1,
+                        _MAX_EVENT_ATTEMPTS,
+                        trace_id[-4:],
+                        extra={
+                            "json_fields": {
+                                "event_type": "circuit_breaker_depleted",
+                                "model": agent._current_model_name,
+                                "attempt": attempt + 1,
+                                "max_event_attempts": _MAX_EVENT_ATTEMPTS,
+                                "trace_id": trace_id,
+                            }
+                        },
+                    )
+                    cascade_model = agent._advance_model_chain(error=None, estimated_tokens=None)
+                    if cascade_model is None:
+                        results.clear()
+                        emitted_texts.clear()
+                        break
+                    model_attempts = 0
+                    continue
 
                 if user_message.parts and hasattr(user_message.parts[0], "text"):
                     user_message.parts[0].text = base_prompt_text
@@ -1239,12 +1276,57 @@ def execute_agent_event(
                         post_writeback_error = True
                         return
 
-                    if attempt < _MAX_RETRIES - 1:
-                        rate_details = extract_rate_limit_details(e)
-                        est_prompt_tokens = (
-                            (len(base_prompt_text) // 4) if base_prompt_text else None
+                    # Per-model budget: force cascade if this model has been tried too many times.
+                    est_prompt_tokens = (len(base_prompt_text) // 4) if base_prompt_text else None
+                    model_before = agent._current_model_name
+                    model_attempts += 1
+                    if model_attempts >= _MAX_MODEL_ATTEMPTS and attempt < _MAX_EVENT_ATTEMPTS - 1:
+                        logger.warning(
+                            "📉 Per-model attempt budget exhausted for %s; cascading (trace: %s)",
+                            agent._current_model_name,
+                            trace_id[-4:],
+                            extra={
+                                "json_fields": {
+                                    "event_type": "per_model_budget_exhausted",
+                                    "model": agent._current_model_name,
+                                    "model_attempts": model_attempts,
+                                    "max_model_attempts": _MAX_MODEL_ATTEMPTS,
+                                    "trace_id": trace_id,
+                                }
+                            },
                         )
-                        model_before = agent._current_model_name
+                        budget_next_model = agent._advance_model_chain(
+                            error=e, estimated_tokens=est_prompt_tokens
+                        )
+                        if budget_next_model is None:
+                            results.clear()
+                            emitted_texts.clear()
+                            break
+                        model_attempts = 0
+                        retry_delay = 0.5
+                        logger.warning(
+                            "🔁 Forced model failover after per-model budget (trace: %s): %s -> %s (delay: %.1fs)",
+                            trace_id[-4:],
+                            agent._current_model_name,
+                            budget_next_model,
+                            retry_delay,
+                            extra={
+                                "json_fields": {
+                                    "event_type": "per_model_budget_failover",
+                                    "from_model": model_before,
+                                    "to_model": budget_next_model,
+                                    "retry_delay": retry_delay,
+                                    "trace_id": trace_id,
+                                }
+                            },
+                        )
+                        results.clear()
+                        emitted_texts.clear()
+                        if retry_delay > 0:
+                            await asyncio.sleep(retry_delay)
+                        continue
+                    if attempt < _MAX_EVENT_ATTEMPTS - 1:
+                        rate_details = extract_rate_limit_details(e)
                         fresh_key = get_active_api_key().strip()
                         current_key = getattr(agent, "_current_api_key", None)
                         rotated_key = (
@@ -1287,11 +1369,17 @@ def execute_agent_event(
                         elif parsed_retry is not None and parsed_retry > 0:
                             retry_delay = min(float(parsed_retry) + 0.5, 65.0)
                         else:
-                            retry_delay = min(2.0 * (attempt + 1), 15.0)
+                            retry_delay = min(
+                                _BACKOFF_BASE * (2**attempt)
+                                + random.uniform(
+                                    0.0, _BACKOFF_JITTER * _BACKOFF_BASE * (2**attempt)
+                                ),
+                                _BACKOFF_MAX,
+                            )
                         logger.warning(
                             "Transient error on attempt %d/%d (trace: %s): %s. Active model failover -> %s (delay: %.1fs)",
                             attempt + 1,
-                            _MAX_RETRIES,
+                            _MAX_EVENT_ATTEMPTS,
                             trace_id[-4:],
                             e,
                             agent._current_model_name,
@@ -1300,7 +1388,7 @@ def execute_agent_event(
                                 "json_fields": {
                                     "event_type": "transient_model_error",
                                     "attempt": attempt + 1,
-                                    "max_retries": _MAX_RETRIES,
+                                    "max_event_attempts": _MAX_EVENT_ATTEMPTS,
                                     "trace_id": trace_id,
                                     "error": str(e),
                                     "failover_model": agent._current_model_name,
@@ -1349,8 +1437,8 @@ def execute_agent_event(
                 trace_id[-4:],
             )
             logger.error(
-                "Model unavailable after %d retries (trace: %s)",
-                _MAX_RETRIES,
+                "Model unavailable after %d event attempts (trace: %s)",
+                _MAX_EVENT_ATTEMPTS,
                 trace_id[-4:],
             )
             rate_limited = True
