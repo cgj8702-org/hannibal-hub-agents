@@ -41,6 +41,12 @@
     "TPM": "250K",
     "RPD": "20"
   },
+  "Gemini 4 Hydrogen": {
+    "Category": "Text-out models",
+    "RPM": "5",
+    "TPM": "250K",
+    "RPD": "20"
+  },
   "Gemini Robotics ER 2 Preview": {
     "Category": "Other models",
     "RPM": "5",
@@ -101,6 +107,18 @@
     "TPM": "0",
     "RPD": "0"
   },
+  "Gemini 4 Carbon": {
+    "Category": "Text-out models",
+    "RPM": "0",
+    "TPM": "0",
+    "RPD": "0"
+  },
+  "Gemini 4 Neon": {
+    "Category": "Text-out models",
+    "RPM": "0",
+    "TPM": "0",
+    "RPD": "0"
+  },
   "Gemini Nano Banana 2.1": {
     "Category": "Multi-modal generative models",
     "RPM": "0",
@@ -108,6 +126,12 @@
     "RPD": "0"
   },
   "Gemini Omni 1.1 Flash": {
+    "Category": "Multi-modal generative models",
+    "RPM": "0",
+    "TPM": "0",
+    "RPD": "0"
+  },
+  "Gemini Omni 1.2 Flash": {
     "Category": "Multi-modal generative models",
     "RPM": "0",
     "TPM": "0",

@@ -35,6 +35,18 @@
     "TPM": "2M",
     "RPD": "Unlimited"
   },
+  "Gemini 4 Carbon": {
+    "Category": "Text-out models",
+    "RPM": "1K",
+    "TPM": "2M",
+    "RPD": "Unlimited"
+  },
+  "Gemini 4 Neon": {
+    "Category": "Text-out models",
+    "RPM": "1K",
+    "TPM": "2M",
+    "RPD": "Unlimited"
+  },
   "Gemini Robotics ER 2 Preview": {
     "Category": "Other models",
     "RPM": "1K",
@@ -54,6 +66,12 @@
     "RPD": "10K"
   },
   "Gemini 3.8 Flash": {
+    "Category": "Text-out models",
+    "RPM": "1K",
+    "TPM": "2M",
+    "RPD": "10K"
+  },
+  "Gemini 4 Hydrogen": {
     "Category": "Text-out models",
     "RPM": "1K",
     "TPM": "2M",
@@ -88,6 +106,12 @@
     "RPM": "1K",
     "TPM": "1M",
     "RPD": "10K"
+  },
+  "Gemini Omni 1.2 Flash": {
+    "Category": "Multi-modal generative models",
+    "RPM": "8",
+    "TPM": "Unlimited",
+    "RPD": "40"
   },
   "Gemini Omni 1.1 Flash": {
     "Category": "Multi-modal generative models",

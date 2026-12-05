@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,9 @@ except ImportError:
 logger = logging.getLogger("rate_limit_parser")
 
 MODEL_MAPPING = {
+    "gemini 4 neon": "models/gemini-4-neon",
+    "gemini 4 hydrogen": "models/gemini-4-hydrogen",
+    "gemini 4 carbon": "models/gemini-4-carbon",
     "gemini 3.8 flash": "models/gemini-3.8-flash",
     "gemini 3.7 flash": "models/gemini-3.7-flash",
     "gemini 3.6 flash": "models/gemini-3.6-flash",
@@ -233,16 +237,45 @@ def extract_rate_limit_records(full_text: str) -> dict[str, dict[str, str]]:
     return records
 
 
-def parse_pdf_file(pdf_path: Path) -> tuple[str, dict[str, dict[str, str]]]:
-    """Parse text and extract model rate limit records from a single PDF file."""
+def _parse_pdf_timestamp(raw_text: str, pdf_path: Path) -> tuple[float, str]:
+    """Return a chronological sort key (timestamp, filename) so newer PDFs override older ones."""
+    match = re.search(
+        r"(\d{1,2}/\d{1,2}/\d{2,4},\s*\d{1,2}:\d{2}\s*(?:AM|PM))",
+        raw_text,
+        re.IGNORECASE,
+    )
+    if match:
+        stamp_str = " ".join(match.group(1).upper().split())
+        for fmt in ("%m/%d/%y, %I:%M %p", "%m/%d/%Y, %I:%M %p"):
+            try:
+                return (datetime.strptime(stamp_str, fmt).timestamp(), pdf_path.name)
+            except ValueError:
+                continue
+    try:
+        return (pdf_path.stat().st_mtime, pdf_path.name)
+    except OSError:
+        return (0.0, pdf_path.name)
+
+
+def _parse_pdf_file_with_sort_key(
+    pdf_path: Path,
+) -> tuple[tuple[float, str], str, dict[str, dict[str, str]]]:
+    """Parse tier, rate limits, and chronological sort key from a single PDF read."""
     full_text = parse_pdf_text(pdf_path)
+    sort_key = _parse_pdf_timestamp(full_text, pdf_path)
     tier = classify_pdf(full_text, filename=pdf_path.name)
 
     if not is_webhook_project_pdf(full_text):
         logger.info("Skipping non-webhook PDF document: %s", pdf_path.name)
-        return tier, {}
+        return sort_key, tier, {}
 
     records = extract_rate_limit_records(full_text)
+    return sort_key, tier, records
+
+
+def parse_pdf_file(pdf_path: Path) -> tuple[str, dict[str, dict[str, str]]]:
+    """Parse text and extract model rate limit records from a single PDF file."""
+    _, tier, records = _parse_pdf_file_with_sort_key(pdf_path)
     return tier, records
 
 
@@ -309,9 +342,15 @@ def main(args_list: list[str] | None = None) -> None:
     free_records: dict[str, dict[str, str]] = {}
     paid_records: dict[str, dict[str, str]] = {}
 
+    parsed_pdfs: list[tuple[tuple[float, str], Path, str, dict[str, dict[str, str]]]] = []
     logger.info("Found %d rate limit PDF candidate(s) to process", len(candidates))
     for pdf_path in candidates:
-        tier, records = parse_pdf_file(pdf_path)
+        sort_key, tier, records = _parse_pdf_file_with_sort_key(pdf_path)
+        parsed_pdfs.append((sort_key, pdf_path, tier, records))
+
+    # Apply older exports first and newest exports last so current quotas win on overlap.
+    parsed_pdfs.sort(key=lambda item: item[0])
+    for _, pdf_path, tier, records in parsed_pdfs:
         logger.info("Parsed %d model quota(s) from %s (%s tier)", len(records), pdf_path.name, tier)
         if tier == "free":
             free_records.update(records)
