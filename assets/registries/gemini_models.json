@@ -461,6 +461,57 @@
       ]
     },
     {
+      "name": "models/gemini-4-carbon",
+      "version": "3.0",
+      "display_name": "Gemini 4 Carbon",
+      "description": "Gemini 4 Carbon",
+      "input_token_limit": 1048576,
+      "output_token_limit": 32768,
+      "supported_actions": [
+        "generateContent",
+        "countTokens",
+        "batchGenerateContent"
+      ],
+      "accessible_tiers": [
+        "free",
+        "paid"
+      ]
+    },
+    {
+      "name": "models/gemini-4-hydrogen",
+      "version": "3.0",
+      "display_name": "Gemini 4 Hydrogen",
+      "description": "Gemini 4 Hydrogen",
+      "input_token_limit": 1048576,
+      "output_token_limit": 65536,
+      "supported_actions": [
+        "generateContent",
+        "countTokens",
+        "batchGenerateContent"
+      ],
+      "accessible_tiers": [
+        "free",
+        "paid"
+      ]
+    },
+    {
+      "name": "models/gemini-4-neon",
+      "version": "3.0",
+      "display_name": "Gemini 4 Neon",
+      "description": "Gemini 4 Neon",
+      "input_token_limit": 1048576,
+      "output_token_limit": 65536,
+      "supported_actions": [
+        "generateContent",
+        "countTokens",
+        "batchGenerateContent"
+      ],
+      "accessible_tiers": [
+        "free",
+        "paid"
+      ]
+    },
+    {
       "name": "models/gemini-flash-latest",
       "version": "Gemini Flash Latest",
       "display_name": "Gemini Flash Latest",
@@ -515,5 +566,5 @@
       ]
     }
   ],
-  "updated_at": "2026-10-21T23:40:23.324750+00:00"
+  "updated_at": "2026-12-05T01:15:22.115966+00:00"
 }
