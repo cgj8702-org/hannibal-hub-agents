@@ -756,12 +756,13 @@ async def test_execute_adk_runner_max_llm_calls_default_and_env(
 
 
 def test_agent_plugins_iteration_and_guardrail_budget() -> None:
-    """Verify WebhookAgent initializes iteration budget to 10 turns and guardrail window to 4."""
+    """Verify WebhookAgent initializes iteration budget to 20 turns and guardrail window to 4."""
     from webhook_agent.core.agent_definition import WebhookAgent
 
     agent = WebhookAgent(dry_run=True)
     assert agent._app.plugins[0].max_turns == 20
     assert agent._app.plugins[0].max_tool_calls == 25
+    assert agent._app.plugins[1].failure_threshold == 6
     assert agent._app.plugins[1].no_progress_window == 4
 
 
