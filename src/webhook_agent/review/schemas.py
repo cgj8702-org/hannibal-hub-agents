@@ -606,6 +606,10 @@ class SyncReviewResponse(BaseModel):
         default_factory=list,
         description="Claims, residual uncertainty, or hypotheses that could not be fully verified against the diff.",
     )
+    context_gaps: list[str] = Field(
+        default_factory=list,
+        description="Audit scope boundaries or verification limits (e.g., runtime behavior deferred to CI).",
+    )
     verdict: Literal["APPROVE", "REQUEST_CHANGES", "COMMENT"] | None = Field(
         default=None,
         description="Optional explicit review verdict (APPROVE, REQUEST_CHANGES, COMMENT)",

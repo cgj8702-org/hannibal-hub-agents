@@ -974,6 +974,16 @@ async def test_before_tool_callback_blocks_list_dir_only_code_review() -> None:
     assert "Mandatory Investigation Gate" in res["error"]
 
 
+def _complete_report() -> dict[str, object]:
+    """Return a minimal review report payload satisfying Sections 5-8 completeness."""
+    return {
+        "risks_and_edge_cases": [{"risk": "Mocked test boundary assumed representative."}],
+        "verified_invariants": ["src/a.py:10: `def fn():` validated"],
+        "semantic_invariants": ["Preserve strict review gate invariants."],
+        "context_gaps": ["Offline unit-test verification only; live GitHub API not called."],
+    }
+
+
 @pytest.mark.anyio
 async def test_before_tool_callback_enforces_multi_file_coverage_and_cross_file_check() -> None:
     """Code audits must inspect modified source files and verify cross-file callers/tests."""
@@ -1000,7 +1010,7 @@ async def test_before_tool_callback_enforces_multi_file_coverage_and_cross_file_
     submit_tool.name = "submit_initial_review"
 
     # Only search_files ran — 0/3 modified source files read -> blocked
-    valid_submit_args = {"pr_number": 42, "report": {}}
+    valid_submit_args = {"pr_number": 42, "report": _complete_report()}
     blocked_search_only = await before_tool_callback(submit_tool, valid_submit_args, ctx)
     assert blocked_search_only is not None
     assert "0/3 inspected" in blocked_search_only["error"]
@@ -1040,7 +1050,7 @@ async def test_before_tool_callback_requires_cross_file_check_after_reading_chan
 
     submit_tool = MagicMock()
     submit_tool.name = "submit_initial_review"
-    valid_submit_args = {"pr_number": 42, "report": {}}
+    valid_submit_args = {"pr_number": 42, "report": _complete_report()}
     blocked = await before_tool_callback(submit_tool, valid_submit_args, ctx)
     assert blocked is not None
     assert "cross-file callers" in blocked["error"]
@@ -1073,7 +1083,10 @@ async def test_before_tool_callback_caps_required_reads_at_three_and_allows_docs
         "deterministic_changed_files": [f"src/f{i}.py" for i in range(1, 6)],
     }
     assert (
-        await before_tool_callback(submit_tool, {"pr_number": 42, "report": {}}, large_ctx) is None
+        await before_tool_callback(
+            submit_tool, {"pr_number": 42, "report": _complete_report()}, large_ctx
+        )
+        is None
     )
 
     docs_only_ctx = MagicMock()
@@ -1086,6 +1099,154 @@ async def test_before_tool_callback_caps_required_reads_at_three_and_allows_docs
         "deterministic_changed_files": ["README.md", "tests/unit/test_foo.py"],
     }
     assert (
-        await before_tool_callback(submit_tool, {"pr_number": 42, "report": {}}, docs_only_ctx)
+        await before_tool_callback(
+            submit_tool, {"pr_number": 42, "report": _complete_report()}, docs_only_ctx
+        )
+        is None
+    )
+
+
+@pytest.mark.anyio
+async def test_before_tool_callback_blocks_incomplete_sections_5_to_8() -> None:
+    """Both submit_initial_review and submit_sync_review must populate Sections 5-8."""
+    from unittest.mock import MagicMock
+
+    from webhook_agent.core.callbacks import before_tool_callback
+    from webhook_agent.core.policy import Mode
+
+    def _make_ctx(is_code_audit: bool = False) -> MagicMock:
+        ctx = MagicMock()
+        ctx.state = {
+            "agent_mode": Mode.FORMAL_AUDIT,
+            "is_code_audit": is_code_audit,
+            "tools_executed": ["read_file", "search_files"],
+            "investigated_files": ["README.md"],
+            "search_queries": ["README"],
+            "deterministic_changed_files": ["README.md"],
+        }
+        return ctx
+
+    scorecard = [
+        {"dimension": "Logic & Boundaries", "status": "PASS", "notes": "Checked README.md:10."},
+        {
+            "dimension": "Concurrency & State",
+            "status": "N/A",
+            "notes": "Docs only; no shared state.",
+        },
+        {"dimension": "Security & Secrets", "status": "PASS", "notes": "No secrets added."},
+        {"dimension": "Contract Integrity", "status": "PASS", "notes": "CLI flags verified."},
+        {"dimension": "Test Coverage & Regressions", "status": "N/A", "notes": "Docs update only."},
+    ]
+
+    for tool_name in ("submit_initial_review", "submit_sync_review"):
+        tool = MagicMock()
+        tool.name = tool_name
+        base_report: dict[str, object] = (
+            {
+                "executive_summary": "Updated README docs.",
+                "scorecard": scorecard,
+                "critical_issues": [],
+                "minor_suggestions": [],
+            }
+            if tool_name == "submit_initial_review"
+            else {
+                "summary": "Updated README docs.",
+                "resolutions": [],
+                "scorecard": scorecard,
+                "critical_issues": [],
+                "minor_suggestions": [],
+            }
+        )
+
+        # Missing all of Sections 5-8 -> rejected naming every missing section
+        blocked_all = await before_tool_callback(
+            tool, {"pr_number": 99, "report": dict(base_report)}, _make_ctx()
+        )
+        assert blocked_all is not None
+        assert "Incomplete Review Sections Gate" in blocked_all["error"]
+        for field_name in (
+            "risks_and_edge_cases",
+            "verified_invariants",
+            "semantic_invariants",
+            "context_gaps",
+        ):
+            assert field_name in blocked_all["error"]
+        assert "do NOT block `APPROVE`" in blocked_all["error"]
+
+        # Lazy placeholder strings must also be rejected
+        placeholder_report = {
+            **base_report,
+            "risks_and_edge_cases": [{"risk": "None recorded.", "recommendation": ""}],
+            "verified_invariants": ["N/A"],
+            "semantic_invariants": ["None"],
+            "context_gaps": ["-"],
+        }
+        blocked_placeholder = await before_tool_callback(
+            tool, {"pr_number": 99, "report": placeholder_report}, _make_ctx()
+        )
+        assert blocked_placeholder is not None
+        assert "Incomplete Review Sections Gate" in blocked_placeholder["error"]
+
+        # Populating Sections 5-7 + context_gaps passes
+        valid_gaps_report = {**base_report, **_complete_report()}
+        assert (
+            await before_tool_callback(
+                tool, {"pr_number": 99, "report": valid_gaps_report}, _make_ctx()
+            )
+            is None
+        )
+
+        # Populating Sections 5-7 + unverified_claims (without context_gaps) also satisfies Section 8
+        valid_claims_report = {
+            **base_report,
+            "risks_and_edge_cases": [{"risk": "Assumes CLI binary on PATH."}],
+            "verified_invariants": ["README.md:10: `uv run` documented."],
+            "semantic_invariants": ["Keep docs aligned with CLI commands."],
+            "unverified_claims": ["Interactive shell binding behavior not executed live."],
+            "context_gaps": [],
+        }
+        assert (
+            await before_tool_callback(
+                tool, {"pr_number": 99, "report": valid_claims_report}, _make_ctx()
+            )
+            is None
+        )
+
+
+@pytest.mark.anyio
+async def test_before_tool_callback_skips_section_gate_without_tracked_state_or_on_legacy_review() -> (
+    None
+):
+    """Section completeness gate only applies to formal submit_* tools in tracked ADK sessions."""
+    from unittest.mock import MagicMock
+
+    from webhook_agent.core.callbacks import before_tool_callback
+    from webhook_agent.core.policy import Mode
+
+    legacy_tool = MagicMock()
+    legacy_tool.name = "review"
+    tracked_ctx = MagicMock()
+    tracked_ctx.state = {
+        "agent_mode": Mode.FORMAL_AUDIT,
+        "is_code_audit": False,
+        "tools_executed": ["read_file"],
+        "investigated_files": ["README.md"],
+        "search_queries": [],
+    }
+    assert (
+        await before_tool_callback(legacy_tool, {"pr_number": 99, "body": "Clean PR."}, tracked_ctx)
+        is None
+    )
+
+    submit_tool = MagicMock()
+    submit_tool.name = "submit_initial_review"
+    untracked_ctx = MagicMock()
+    untracked_ctx.state = {
+        "agent_mode": Mode.FORMAL_AUDIT,
+        "is_code_audit": False,
+        "tools_executed": ["read_file"],
+    }
+    assert (
+        await before_tool_callback(submit_tool, {"pr_number": 99, "report": {}}, untracked_ctx)
         is None
     )

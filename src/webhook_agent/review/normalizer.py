@@ -128,6 +128,16 @@ def _normalize_file_audit_notes(normalized: dict[str, Any]) -> None:
     normalized["file_audit_notes"] = clean_notes
 
 
+def _normalize_context_gaps(normalized: dict[str, Any]) -> None:
+    """Normalize Section 8 audit scope context_gaps into stripped strings."""
+    raw_gaps = normalized.get("context_gaps")
+    normalized["context_gaps"] = (
+        [str(g).strip() for g in raw_gaps if g and str(g).strip()]
+        if isinstance(raw_gaps, list)
+        else []
+    )
+
+
 def normalize_code_review_payload(data: Any) -> Any:
     """Normalize and repair raw dictionary payload before CodeReviewResponse validation."""
     if not isinstance(data, dict):
@@ -481,10 +491,7 @@ def normalize_code_review_payload(data: Any) -> Any:
         else []
     )
 
-    raw_gaps = normalized.get("context_gaps")
-    normalized["context_gaps"] = (
-        [str(g) for g in raw_gaps if g] if isinstance(raw_gaps, list) else []
-    )
+    _normalize_context_gaps(normalized)
 
     return normalized
 
@@ -904,5 +911,6 @@ def normalize_sync_review_payload(data: Any) -> Any:
                 if inv_text:
                     clean_semantic.append(clean_field_string(inv_text))
     normalized["semantic_invariants"] = clean_semantic
+    _normalize_context_gaps(normalized)
 
     return normalized

@@ -207,3 +207,73 @@ def test_sync_review_with_resolutions_renders_resolution_tracker() -> None:
     assert "RESOLVED" in md
     # Scorecard should be section 3
     assert "### 3. Audit Dimension Scorecard" in md
+
+
+def test_sync_review_renders_context_gaps_in_section_8_and_allows_approve() -> None:
+    """SyncReviewResponse renders context_gaps in Section 8 and stays eligible for APPROVE."""
+    from webhook_agent.review.formatter import calculate_sync_verdict
+
+    data = {
+        "summary": "Clean incremental update.",
+        "resolutions": [],
+        "scorecard": [
+            {"dimension": "Logic & Boundaries", "status": "PASS", "notes": "Checked."},
+        ],
+        "critical_issues": [],
+        "minor_suggestions": [],
+        "risks_and_edge_cases": [{"risk": "Assumes default timeout.", "recommendation": "Keep."}],
+        "verified_invariants": ["src/app.py:12: `return ok` verified."],
+        "semantic_invariants": ["Preserve non-blocking APPROVE contract."],
+        "unverified_claims": [],
+        "context_gaps": ["Offline pytest run only; Cloud Run not deployed."],
+    }
+    sync_obj = SyncReviewResponse.model_validate(data)
+    assert calculate_sync_verdict(sync_obj) == "APPROVE"
+    md = sync_obj.to_markdown(verdict="APPROVE")
+    assert "### 8. Residual Uncertainty & Context Gaps" in md
+    assert "* **Context Gaps:** Offline pytest run only; Cloud Run not deployed." in md
+
+
+def test_sync_review_without_prior_reviews_preserves_risks_and_context_gaps() -> None:
+    """Fallback to initial layout when has_prior_reviews=False must not drop Section 5 or Section 8 context_gaps."""
+    from webhook_agent.review.formatter import render_sync_review_markdown
+
+    sync_obj = SyncReviewResponse.model_validate(
+        {
+            "summary": "First structured audit.",
+            "resolutions": [],
+            "scorecard": [
+                {"dimension": "Logic & Boundaries", "status": "PASS", "notes": "Checked."},
+            ],
+            "critical_issues": [],
+            "minor_suggestions": [],
+            "risks_and_edge_cases": [
+                {
+                    "risk": "Cold start latency budget assumes <2s.",
+                    "recommendation": "Monitor startup.",
+                }
+            ],
+            "verified_invariants": ["src/app.py:12: `return ok` verified."],
+            "semantic_invariants": ["Preserve fallback rendering parity."],
+            "unverified_claims": [],
+            "context_gaps": ["Mocked GitHub client only."],
+        }
+    )
+    md = render_sync_review_markdown(sync_obj, verdict="APPROVE", has_prior_reviews=False)
+    assert "### 5. Potential Risks & Edge Cases" in md
+    assert "Cold start latency budget assumes <2s." in md
+    assert "### 8. Residual Uncertainty & Context Gaps" in md
+    assert "* **Context Gaps:** Mocked GitHub client only." in md
+
+
+def test_normalize_sync_review_payload_preserves_and_strips_context_gaps() -> None:
+    """normalize_sync_review_payload strips whitespace and drops empty context_gaps entries."""
+    from webhook_agent.review.normalizer import normalize_sync_review_payload
+
+    normalized = normalize_sync_review_payload(
+        {
+            "summary": "Clean sync.",
+            "context_gaps": ["  Offline tests only.  ", "", "   ", None],
+        }
+    )
+    assert normalized["context_gaps"] == ["Offline tests only."]
