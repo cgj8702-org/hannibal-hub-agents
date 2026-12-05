@@ -1054,6 +1054,8 @@ def execute_agent_event(
                     deterministic_state["active_tier"] = current_tier_val.strip()
 
                 # Circuit breaker: skip any model currently marked depleted.
+                # Note: we do NOT increment `attempt` here — skipping a depleted model
+                # should not consume an event attempt slot.
                 if _DEPLETED_MODEL_REGISTRY.is_depleted(agent._current_model_name):
                     logger.warning(
                         "🚫 Circuit breaker: model %s is depleted; cascading before attempt %d/%d (trace: %s)",
@@ -1076,8 +1078,11 @@ def execute_agent_event(
                         results.clear()
                         emitted_texts.clear()
                         break
-                    model_attempts = 0
-                    continue
+                    # Do NOT set model_attempts = 0 and do NOT continue here.
+                    # Instead, fall through to the model inference section,
+                    # but with a fresh model. The attempt counter will be
+                    # incremented only after actual inference.
+                    agent._current_model_name = cascade_model
 
                 if user_message.parts and hasattr(user_message.parts[0], "text"):
                     user_message.parts[0].text = base_prompt_text
