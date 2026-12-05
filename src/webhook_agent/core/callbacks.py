@@ -672,6 +672,85 @@ def _state_has_key(state: Any, key: str) -> bool:
         return False
 
 
+_PLACEHOLDER_SECTION_ENTRIES = frozenset(
+    {"none", "n/a", "na", "null", "none recorded", "none recorded.", "-"}
+)
+
+
+def _has_tracked_coverage(state: Any) -> bool:
+    """Return True when the session state initializes active ADK tool-tracking keys."""
+    return any(
+        _state_has_key(state, k)
+        for k in (
+            "investigated_files",
+            "user:investigated_files",
+            "search_queries",
+            "user:search_queries",
+        )
+    )
+
+
+def _is_meaningful_text(value: Any) -> bool:
+    """Return True when a scalar value carries substantive non-placeholder text."""
+    if value is None:
+        return False
+    cleaned = str(value).strip()
+    return bool(cleaned) and cleaned.lower() not in _PLACEHOLDER_SECTION_ENTRIES
+
+
+def _has_populated_entries(items: Any) -> bool:
+    """Return True when items contains at least one meaningful non-placeholder entry."""
+    if not isinstance(items, (list, tuple)):
+        return False
+    for item in items:
+        if isinstance(item, dict):
+            if any(_is_meaningful_text(v) for v in item.values()):
+                return True
+        elif _is_meaningful_text(item):
+            return True
+    return False
+
+
+def _check_review_section_completeness(
+    tool_name: str,
+    report: dict[str, Any],
+    state: Any,
+) -> str | None:
+    """Reject formal review submissions that omit required template Sections 5-8."""
+    if not _has_tracked_coverage(state):
+        return None
+
+    missing: list[str] = []
+    if not _has_populated_entries(report.get("risks_and_edge_cases")):
+        missing.append(
+            "`risks_and_edge_cases` (Section 5: state operational boundaries, edge cases, or assumptions checked; non-blocking)"
+        )
+    if not _has_populated_entries(report.get("verified_invariants")):
+        missing.append(
+            "`verified_invariants` (Section 6: cite >= 1 diff-grounded `path:line` or `test_*` guarantee)"
+        )
+    if not _has_populated_entries(report.get("semantic_invariants")):
+        missing.append(
+            "`semantic_invariants` (Section 7: state 1-2 system/contract guarantees anchored in repo entities)"
+        )
+    has_section_8 = _has_populated_entries(report.get("context_gaps")) or _has_populated_entries(
+        report.get("unverified_claims")
+    )
+    if not has_section_8:
+        missing.append(
+            "`context_gaps` (Section 8: state >= 1 audit scope boundary or verification limit, or populate `unverified_claims`; `context_gaps` is non-blocking)"
+        )
+
+    if not missing:
+        return None
+
+    return (
+        f"Incomplete Review Sections Gate: Before submitting via `{tool_name}`, "
+        f"populate missing required sections: {'; '.join(missing)}. "
+        "Note: `risks_and_edge_cases` and `context_gaps` are informational and do NOT block `APPROVE`."
+    )
+
+
 def _check_investigation_coverage(state: Any) -> str | None:
     """Return a corrective error message if code-audit exploration is incomplete, else None."""
     investigative_tools = {"read_file", "search_files"}
@@ -683,16 +762,7 @@ def _check_investigation_coverage(state: Any) -> str | None:
             "and related test suites across the repository before submitting your review."
         )
 
-    has_tracked_coverage = any(
-        _state_has_key(state, k)
-        for k in (
-            "investigated_files",
-            "user:investigated_files",
-            "search_queries",
-            "user:search_queries",
-        )
-    )
-    if not has_tracked_coverage:
+    if not _has_tracked_coverage(state):
         return None
 
     changed_raw = (
@@ -843,6 +913,25 @@ async def before_tool_callback(
                     "Please fix the argument types/names and try again."
                 )
             }
+
+    if tool.name in ("submit_initial_review", "submit_sync_review") and isinstance(
+        args.get("report"), dict
+    ):
+        section_error = _check_review_section_completeness(
+            tool.name, args["report"], tool_context.state
+        )
+        if section_error is not None:
+            logger.info(
+                "🛑 [Section Completeness Gate] Blocked incomplete %s() submission (missing required Sections 5-8).",
+                tool.name,
+                extra={
+                    "json_fields": {
+                        "event_type": "section_completeness_gate_blocked",
+                        "tool": tool.name,
+                    }
+                },
+            )
+            return {"error": section_error}
 
     # Track executed tools and inspected paths/queries in session state for downstream audit gates
     tools_executed = tool_context.state.setdefault("tools_executed", [])

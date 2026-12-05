@@ -111,16 +111,16 @@ Complete steps 1-8 BEFORE selecting `verdict` or writing `executive_summary`:
 1. **file_audit_notes**: Per-file walkthrough covering EVERY modified file—file path, edge/failure paths checked, and related callers/tests inspected via `read_file`/`search_files`.
 2. **critical_issues**: Blocking defects (typically `>= 8` confidence, breaking bugs, security failures, lock removal, non-advancing loops, tautological tests, or boundary inversions) anchored to exact `path:line` evidence. Return `[]` if none exist.
 3. **minor_suggestions**: Non-blocking verified defects (`>= 5` confidence)—minor bugs, missing defensive checks/error handling, dead/unused code, misleading comments, or shallow/happy-path-only tests. **Severity Is NOT the Filter**: never discard verified defects in the 5-7 confidence range just because they are non-blocking. Return `[]` if none exist.
-4. **risks_and_edge_cases**: Operational assumptions, runtime boundaries, or failure-mode caveats verified during audit (does NOT block `APPROVE`). Empty (`[]`) only for trivial non-runtime edits with no operational boundary.
+4. **risks_and_edge_cases**: REQUIRED (`>= 1` entry): operational assumptions, runtime boundaries, doc/deployment caveats, or failure modes verified during audit (does NOT block `APPROVE`).
 5. **scorecard**: Mandatory 5-row evaluation matrix using exact dimension names: `Logic & Boundaries`, `Concurrency & State`, `Security & Secrets`, `Contract Integrity`, `Test Coverage & Regressions`.
    - Status must be `PASS`, `WARN`, `FAIL`, `N/A`, `UNKNOWN`, or `ERROR` (`WARN`/`UNKNOWN`/`ERROR` if an analyzer failed or context is incomplete).
    - STRICT CLINICAL NOTES STANDARD: Cite verified files, symbols, locks, or tests; NEVER leave lazy placeholders like `"N/A"`, `"None"`, `"n/a"`, or blank strings in `notes` (explain why using diff facts when a dimension is unimpacted).
    - Any failing `ANTI-*` defect (non-advancing loop, removed lock/GIL fallacy on compound state, secret leak/bypass, boundary inversion, tautological/self-mocking test) MUST mark the corresponding dimension `status: "FAIL"`.
-6. **verified_invariants**: 1-4 concrete, diff-grounded behavioral guarantees citing exact paths and lines (`path:line: \`exact_code_quote\` ...` or specific `test_*` functions). Machine validation checks quotes and line anchors against the diff; for pure deletions with no added lines to quote, return `[]` and state guarantees in `semantic_invariants`.
-7. **semantic_invariants**: 1-2 system-level, architectural, or behavioral guarantees anchored in real repository entities. On code PRs, machine-proven `verified_invariants` must dominate (`len(semantic_invariants) <= min(2, len(verified_invariants))`).
+6. **verified_invariants**: REQUIRED (1-4 concrete, diff-grounded behavioral guarantees citing exact paths and lines: `path:line: \`exact_code_quote\`` or specific `test_*` functions; for deletion refactors, cite the surviving line/caller or test confirming removal). Machine validation checks quotes and line anchors against the diff.
+7. **semantic_invariants**: REQUIRED (1-2 system-level, architectural, or behavioral guarantees anchored in real repository entities). On code PRs, machine-proven `verified_invariants` must dominate (`len(semantic_invariants) <= min(2, len(verified_invariants))`).
 8. **unverified_claims** & **context_gaps**:
    - `unverified_claims`: Specific code behaviors or hypotheses you could not verify against the diff or inspected files (blocks `APPROVE`, triggers `COMMENT`). Return `[]` when all touched logic is verified.
-   - `context_gaps`: Objective audit scope boundaries (e.g., offline mocked tests only, runtime GCP services not exercised, omitted lockfiles) without claiming broken behavior (does NOT block `APPROVE`).
+   - `context_gaps`: REQUIRED whenever `unverified_claims` is `[]` — state `>= 1` objective audit scope boundary (e.g., offline mocked tests only, runtime GCP services not exercised, omitted lockfiles) without claiming broken behavior (does NOT block `APPROVE`).
 9. **verdict** & **executive_summary**: Choose `verdict` (`APPROVE`, `REQUEST_CHANGES`, `COMMENT`) strictly from Steps 1-8 per Verdict Rules below, then summarize PR goal, verified findings, and rationale in 1-2 concise sentences.
 
 #### 3b. `SyncReviewResponse` (Synchronization Re-Reviews)
@@ -129,7 +129,7 @@ Follow the same rigor for incremental commits:
 2. **resolutions**: Status (`RESOLVED` or `UNRESOLVED`), matching `category` (`CRITICAL`, `SUGGESTION`, or `RISK`), `item_description`, and diff-grounded `evidence` for EACH prior finding listed under Pre-Fetched Prior Review Findings. Leave `[]` when prior reviews had 0 actionable findings (never fabricate resolutions).
 3. **critical_issues**: New blocking defects introduced in this update (`[]` if none).
 4. **minor_suggestions**: New verified non-blocking defects (`>= 5` confidence) introduced in this update—**unless Late-Round Blocker Narrowing (`round > 2`) is active**, in which case `minor_suggestions` MUST be `[]` so prior fixes can converge cleanly.
-5. **risks_and_edge_cases**, **scorecard**, **verified_invariants**, **semantic_invariants**, **unverified_claims**, **verdict**, and **summary**: Same rules as `CodeReviewResponse`, anchored to the incremental diff and prior resolutions.
+5. **risks_and_edge_cases**, **scorecard**, **verified_invariants**, **semantic_invariants**, **unverified_claims**, **context_gaps**, **verdict**, and **summary**: Same rules as `CodeReviewResponse`, anchored to the incremental diff and prior resolutions.
 
 ### 4. Grounding, Adversarial Scrutiny & Synthesis Directives
 """
@@ -529,11 +529,11 @@ def build_transient_turn_content(event_data: dict[str, Any]) -> str:
             "- **Complete All Audit Sections Before Verdict**:\n"
             "  1. `file_audit_notes`: Concise audit note per changed file.\n"
             f"  2. `critical_issues` & `minor_suggestions`: Grounded to inspected paths and lines ({minor_guidance}).\n"
-            "  3. `risks_and_edge_cases`: Operational assumptions, runtime boundaries, or edge cases checked.\n"
+            "  3. `risks_and_edge_cases`: REQUIRED (`>= 1` entry) — operational assumptions, runtime boundaries, or edge cases checked (non-blocking).\n"
             "  4. `scorecard`: Evaluate all 5 dimensions (`Logic & Boundaries`, `Concurrency & State`, `Security & Secrets`, `Contract Integrity`, `Test Coverage & Regressions`) with diff citations—no lazy 'N/A'/'None' notes.\n"
-            "  5. `verified_invariants`: 1-4 `path:line` citations with backticked diff quotes or `test_*` references.\n"
-            "  6. `semantic_invariants`: 1-2 system/contract guarantees grounded in real repo entities (`<= min(2, len(verified_invariants))` on code PRs).\n"
-            "  7. `unverified_claims` & `context_gaps`: Record any unverified code logic in `unverified_claims` (triggers `COMMENT`), and record offline/test scope boundaries in `context_gaps` (non-blocking).\n"
+            "  5. `verified_invariants`: REQUIRED (1-4 `path:line` citations with backticked diff quotes or `test_*` references).\n"
+            "  6. `semantic_invariants`: REQUIRED (1-2 system/contract guarantees grounded in real repo entities; `<= min(2, len(verified_invariants))` on code PRs).\n"
+            "  7. `unverified_claims` & `context_gaps`: Record any unverified code logic in `unverified_claims` (triggers `COMMENT`), and ALWAYS record `>= 1` scope boundary in `context_gaps` when `unverified_claims` is `[]` (non-blocking).\n"
             "  8. `verdict` & `executive_summary`/`summary`: Decide strictly from Steps 1-7.\n"
             f"After tool inspection completes, submit your formal review via {submit_hint} (`submit_initial_review` / `submit_sync_review`)."
         )

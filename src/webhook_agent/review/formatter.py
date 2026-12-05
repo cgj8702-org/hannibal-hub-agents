@@ -816,22 +816,11 @@ def render_code_review_markdown(
     )
 
     # Section 8: Unverified Claims & Residual Uncertainty
-    gap_lines: list[str] = []
-    if review.unverified_claims:
-        for claim in review.unverified_claims:
-            gap_lines.append(f"* {claim}")
-    if review.context_gaps:
-        gaps_str = ", ".join(review.context_gaps)
-        gap_lines.append(f"* **Context Gaps:** {gaps_str}")
     markdown_parts.extend(
-        [
-            "",
-            "---",
-            "",
-            "### 8. Residual Uncertainty & Context Gaps",
-            "",
-            "\n".join(gap_lines) if gap_lines else "_None recorded._",
-        ]
+        _build_section_8_lines(
+            review.unverified_claims,
+            review.context_gaps,
+        )
     )
 
     meta = {
@@ -888,6 +877,25 @@ def render_code_review_markdown(
     return f"{rendered_body}\n\n{metadata_comment}\n"
 
 
+def _build_section_8_lines(
+    unverified_claims: list[str],
+    context_gaps: list[str],
+) -> list[str]:
+    """Build Section 8 markdown lines for residual uncertainty and context gaps."""
+    gap_lines = [f"* {claim}" for claim in unverified_claims]
+    if context_gaps:
+        gaps_str = ", ".join(context_gaps)
+        gap_lines.append(f"* **Context Gaps:** {gaps_str}")
+    return [
+        "",
+        "---",
+        "",
+        "### 8. Residual Uncertainty & Context Gaps",
+        "",
+        "\n".join(gap_lines) if gap_lines else "_None recorded._",
+    ]
+
+
 def render_sync_review_markdown(
     review: SyncReviewResponse,
     verdict: str | None = None,
@@ -902,10 +910,11 @@ def render_sync_review_markdown(
             "scorecard": [s.model_dump() for s in review.scorecard],
             "critical_issues": [item.model_dump() for item in review.critical_issues],
             "minor_suggestions": [item.model_dump() for item in review.minor_suggestions],
-            "risks_and_edge_cases": [],
+            "risks_and_edge_cases": [item.model_dump() for item in review.risks_and_edge_cases],
             "verified_invariants": list(review.verified_invariants),
             "semantic_invariants": list(review.semantic_invariants),
             "unverified_claims": list(review.unverified_claims),
+            "context_gaps": list(review.context_gaps),
             "model": review.model,
         }
         cr_obj = CodeReviewResponse.model_validate(cr_data)
@@ -1067,16 +1076,11 @@ def render_sync_review_markdown(
     )
 
     # Section 8: Residual Uncertainty & Context Gaps
-    u_lines = [f"* {claim}" for claim in review.unverified_claims]
     markdown_parts.extend(
-        [
-            "",
-            "---",
-            "",
-            "### 8. Residual Uncertainty & Context Gaps",
-            "",
-            "\n".join(u_lines) if u_lines else "_None recorded._",
-        ]
+        _build_section_8_lines(
+            review.unverified_claims,
+            review.context_gaps,
+        )
     )
 
     meta = {
