@@ -22,7 +22,7 @@ from webhook_agent.constants import (
 )
 from webhook_agent.webhook_types import ActionResult
 
-logger = logging.getLogger("webhook_agent.writeback_policy")
+logger = logging.getLogger("webhook_agent.review.writeback_policy")
 
 
 class CommentRateLimiter:

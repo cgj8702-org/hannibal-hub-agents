@@ -377,3 +377,42 @@ def test_evaluate_dependency_fast_path_not_approved() -> None:
         )
 
         assert handled is False
+
+
+@patch("webhook_agent.review.fast_path.logger")
+def test_evaluate_dependency_fast_path_skipped_submission_logs_skip(
+    mock_logger: MagicMock,
+) -> None:
+    """Verify fast-path logs skipped formal submission rather than claiming approval when submitted=False."""
+    mock_gh = MagicMock()
+    mock_repo = MagicMock()
+    mock_repo.get_pull.return_value = MagicMock()
+    mock_gh.get_repo.return_value = mock_repo
+
+    payload = {"sender": {"login": "dependabot[bot]"}}
+    raw = {"changed_files": ["uv.lock"], "pr_diff": "diff --git a/uv.lock b/uv.lock\n..."}
+    pr_data = {"head": {"ref": "dependabot/uv/pkg-1.0.0", "sha": "abc123"}}
+
+    with (
+        patch("webhook_agent.analysis.lockfile_validator.is_pure_dependency_pr", return_value=True),
+        patch("webhook_agent.analysis.lockfile_validator.validate_lockfile_diff") as mock_val,
+        patch(
+            "webhook_agent.review.fast_path._submit_formal_review",
+            return_value=("Skipped: review claim already exists", False),
+        ),
+    ):
+        mock_val.return_value = MagicMock(should_approve=True, summary="Valid lockfile bump")
+        handled = evaluate_dependency_fast_path(
+            gh=mock_gh,
+            repo_name="owner/repo",
+            payload=payload,
+            raw=raw,
+            pr_data=pr_data,
+            pr_number=42,
+            dry_run=False,
+        )
+
+    assert handled is True
+    logged_messages = [call.args[0] for call in mock_logger.info.call_args_list if call.args]
+    assert any("skipped formal review submission" in msg for msg in logged_messages)
+    assert not any("Deterministically approved" in msg for msg in logged_messages)

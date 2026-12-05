@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 import pytest
@@ -1218,3 +1219,32 @@ def test_enforce_verdict_probe5_architectural_boundary_fail() -> None:
     assert verdict == "REQUEST_CHANGES"
     assert "FAIL" in rendered_body
     assert "PROVEN architectural boundary violation" in rendered_body
+
+
+def test_enforce_verdict_emits_mechanical_verdict_log_only_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify _enforce_verdict logs mechanical verdict decision once rather than twice."""
+    review_dict = {
+        "verdict": "REQUEST_CHANGES",
+        "executive_summary": "Found critical bug.",
+        "scorecard": [
+            {"dimension": "Logic & Boundaries", "status": "FAIL", "notes": "Off by one"},
+        ],
+        "critical_issues": [
+            {
+                "path": "src/app.py",
+                "line": 10,
+                "description": "Off by one",
+                "suggested_fix": "fix()",
+                "severity": "CRITICAL",
+                "category": "LOGIC",
+            }
+        ],
+        "minor_suggestions": [],
+    }
+    with caplog.at_level(logging.INFO, logger="webhook_agent.review.formatter"):
+        _enforce_verdict(json.dumps(review_dict), "REQUEST_CHANGES")
+
+    verdict_logs = [r for r in caplog.records if "Mechanical verdict:" in r.getMessage()]
+    assert len(verdict_logs) == 1

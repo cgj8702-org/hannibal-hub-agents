@@ -191,7 +191,7 @@ async def test_after_model_callback_with_explicit_thoughts(monkeypatch: pytest.M
     assert ctx.state.get("candidates_tokens") == 25
     assert ctx.state.get("thoughts_tokens") == 50
     mock_record.assert_awaited_once_with(
-        model="gemini-3.1-flash-lite",
+        model="gemini-3.5-flash-lite",
         actual_tokens=175,
     )
 
@@ -870,9 +870,10 @@ async def test_before_tool_callback_typed_review_tools_investigation_gate() -> N
 
 @pytest.mark.anyio
 async def test_before_tool_callback_always_blocks_uninvestigated_code_review(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Even if legacy single-turn env/state flags are set, code review tools are blocked until read_file or search_files runs."""
+    import logging
     from unittest.mock import MagicMock
 
     from webhook_agent.core.callbacks import before_tool_callback
@@ -881,6 +882,7 @@ async def test_before_tool_callback_always_blocks_uninvestigated_code_review(
     monkeypatch.setenv("ENABLE_SINGLE_TURN_REVIEW", "1")
 
     for tool_name in ["submit_initial_review", "submit_sync_review", "review"]:
+        caplog.clear()
         tool = MagicMock()
         tool.name = tool_name
         args = {"pr_number": 42, "body": "{}"} if tool_name == "review" else {"report": {}}
@@ -892,10 +894,52 @@ async def test_before_tool_callback_always_blocks_uninvestigated_code_review(
             "tools_executed": [],  # Zero prior tools executed
         }
 
-        res = await before_tool_callback(tool, args, ctx)
+        with caplog.at_level(logging.INFO):
+            res = await before_tool_callback(tool, args, ctx)
         assert res is not None
         assert "error" in res
         assert "Mandatory Investigation Gate" in res["error"]
+        gate_records = [
+            r
+            for r in caplog.records
+            if getattr(r, "json_fields", {}).get("event_type") == "investigation_gate_blocked"
+        ]
+        assert len(gate_records) == 1
+        assert gate_records[0].json_fields["tool"] == tool_name
+        assert f"{tool_name}()" in gate_records[0].getMessage()
+
+
+@pytest.mark.anyio
+async def test_after_model_callback_avoids_truncated_gemini3_fallback(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """When state has no active_model, after_model_callback falls back to model_version or registry default, never 'gemini-3'."""
+    import logging
+    from unittest.mock import AsyncMock
+
+    from webhook_agent.models.rate_limiter import rpm_waiter
+
+    ctx = MagicMock()
+    ctx.agent = None
+    ctx.state = {}
+
+    resp = MagicMock()
+    resp.model_version = "gemini-3.1-flash-lite"
+    resp.usage_metadata.total_token_count = 40
+    resp.usage_metadata.prompt_token_count = 30
+    resp.usage_metadata.candidates_token_count = 10
+    resp.usage_metadata.thoughts_token_count = 0
+
+    mock_record = AsyncMock()
+    monkeypatch.setattr(rpm_waiter, "record_actual_tokens", mock_record)
+
+    with caplog.at_level(logging.INFO):
+        await after_model_callback(ctx, resp)
+
+    token_records = [r for r in caplog.records if "[LLM Token Usage]" in r.getMessage()]
+    assert len(token_records) == 1
+    assert token_records[0].json_fields["model"] == "gemini-3.1-flash-lite"
+    mock_record.assert_awaited_once_with(model="gemini-3.1-flash-lite", actual_tokens=40)
 
 
 @pytest.mark.anyio

@@ -3473,3 +3473,77 @@ def test_execute_agent_event_rotates_key_on_quota_before_cascading() -> None:
     assert len(results2) == 1
     mock_agent2.rotate_api_key.assert_not_called()
     mock_agent2._advance_model_chain.assert_called_once()
+
+
+def test_execute_agent_event_records_cascaded_model_in_state_and_event_data() -> None:
+    """Verify failover model cascade updates session state deltas and event_data['executed_model']."""
+    mock_agent = MagicMock()
+    mock_agent._derive_session_id.return_value = "owner/repo/42"
+    mock_agent._build_user_message.return_value = MagicMock(parts=[MagicMock(text="Audit request")])
+    mock_agent._current_model_name = "gemini-3.5-flash-lite"
+    mock_agent._current_tier = "free"
+    mock_agent._normalize_model_name.side_effect = lambda m: str(m).lower()
+
+    def _cascade(**_kwargs: Any) -> str:
+        mock_agent._current_model_name = "gemini-3.1-flash-lite"
+        return "gemini-3.1-flash-lite"
+
+    mock_agent._advance_model_chain.side_effect = _cascade
+    mock_session = MagicMock()
+    mock_session.state = {}
+    appended_events: list[Any] = []
+
+    async def _append_event(_session: Any, event: Any) -> None:
+        appended_events.append(event)
+        delta = getattr(getattr(event, "actions", None), "state_delta", None) or {}
+        mock_session.state.update(delta)
+
+    mock_agent._session_service.get_session = AsyncMock(return_value=mock_session)
+    mock_agent._session_service.create_session = AsyncMock()
+    mock_agent._session_service.append_event = AsyncMock(side_effect=_append_event)
+    mock_agent._session_service.user_state = {}
+
+    attempts = 0
+
+    async def _mock_runner(*_args: Any, **kwargs: Any) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("503 UNAVAILABLE")
+        kwargs["results"].append(
+            MagicMock(
+                tool="submit_initial_review",
+                success=True,
+                detail="Submitted review",
+                action_result="Submitted review",
+            )
+        )
+
+    event_data = _make_pr_audit_event()
+    with (
+        patch(
+            "webhook_agent.core.execution._select_model_for_event",
+            return_value="gemini-3.5-flash-lite",
+        ),
+        patch("webhook_agent.core.execution._resolve_tier", return_value="free"),
+        patch("webhook_agent.core.execution.get_active_api_key", return_value="same-key"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch("webhook_agent.core.execution._execute_adk_runner", side_effect=_mock_runner),
+        patch("webhook_agent.core.execution.asyncio.sleep", new_callable=AsyncMock),
+    ):
+        execute_agent_event(
+            agent=mock_agent,
+            event_data=event_data,
+            gh_client=MagicMock(),
+            trace_id="trace-cascade-telemetry",
+        )
+
+    assert attempts == 2
+    assert mock_session.state["active_model"] == "gemini-3.1-flash-lite"
+    assert mock_session.state["model_name"] == "gemini-3.1-flash-lite"
+    assert event_data["executed_model"] == "gemini-3.1-flash-lite"
+    assert appended_events[-1].actions.state_delta["active_model"] == "gemini-3.1-flash-lite"

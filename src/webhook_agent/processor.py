@@ -476,6 +476,9 @@ class WebhookProcessor:
         if not self.should_process_event(payload):
             return
 
+        # Set canonical event name before building log context so telemetry and routing stay accurate.
+        payload["canonical"] = event_key
+
         ctx = _extract_log_context(payload)
         logger.debug(
             "Processing event: %s [repo=%s, delivery_id=%s]",
@@ -511,9 +514,6 @@ class WebhookProcessor:
                 }
             },
         )
-
-        # Set canonical event name in payload for AgentCore and WebhookAgent
-        payload["canonical"] = event_key
 
         try:
             self._dispatch_event(payload, event_key, delivery_id, ci_verified=ci_verified, ctx=ctx)
@@ -699,6 +699,13 @@ class WebhookProcessor:
             if not dry_run and eyes_reaction is not None:
                 _remove_eyes_reaction(gh, repo_name, payload, reaction=eyes_reaction)
             raise
+
+        executed_model = payload.get("executed_model")
+        if isinstance(executed_model, str) and executed_model.strip():
+            ctx["model"] = executed_model.strip()
+        executed_tier = payload.get("executed_tier")
+        if isinstance(executed_tier, str) and executed_tier.strip():
+            ctx["tier"] = executed_tier.strip()
 
         has_meaningful_writeback = _has_meaningful_writeback(results)
         if not dry_run and eyes_reaction is not None and not has_meaningful_writeback:

@@ -34,7 +34,7 @@ logging.basicConfig(
     force=True,
 )
 
-logger = logging.getLogger("main")
+logger = logging.getLogger("webhook_agent.main")
 
 
 def run_worker() -> None:

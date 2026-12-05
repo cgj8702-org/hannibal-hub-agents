@@ -13,7 +13,7 @@ from typing import Any
 
 from webhook_agent.constants import DEFAULT_FIRESTORE_PROJECT
 
-logger = logging.getLogger("review_idempotency")
+logger = logging.getLogger("webhook_agent.state.review_idempotency")
 
 firestore: Any = None
 try:
