@@ -122,10 +122,12 @@ async def before_agent_callback(callback_context: CallbackContext) -> None:
 
     callback_context.state["tools_executed"] = []
     callback_context.state["investigated_files"] = []
+    callback_context.state["investigated_file_ranges"] = {}
     callback_context.state["search_queries"] = []
     if isinstance(callback_context.state, dict):
         callback_context.state.pop("user:tools_executed", None)
         callback_context.state.pop("user:investigated_files", None)
+        callback_context.state.pop("user:investigated_file_ranges", None)
         callback_context.state.pop("user:search_queries", None)
     agent_name = getattr(callback_context, "agent_name", None) or getattr(
         getattr(callback_context, "agent", None), "name", "unknown_agent"
@@ -751,6 +753,75 @@ def _check_review_section_completeness(
     )
 
 
+def _format_line_ranges(lines: list[int], max_groups: int = 4) -> str:
+    """Compactly format sorted line numbers into ranges (e.g. '12-18, 42')."""
+    if not lines:
+        return ""
+    sorted_lines = sorted(set(lines))
+    groups: list[tuple[int, int]] = []
+    start = end = sorted_lines[0]
+    for ln in sorted_lines[1:]:
+        if ln <= end + 1:
+            end = ln
+        else:
+            groups.append((start, end))
+            start = end = ln
+    groups.append((start, end))
+    parts = [f"{a}" if a == b else f"{a}-{b}" for a, b in groups[:max_groups]]
+    if len(groups) > max_groups:
+        parts.append("...")
+    return ", ".join(parts)
+
+
+def _find_uncovered_changed_files(
+    read_changed: list[str],
+    state: Any,
+) -> list[str]:
+    """Identify modified source files whose read_file calls missed changed hunk lines."""
+    raw_changed_lines = (
+        state.get("deterministic_changed_lines")
+        or state.get("user:deterministic_changed_lines")
+        or {}
+    )
+    raw_ranges = (
+        state.get("investigated_file_ranges") or state.get("user:investigated_file_ranges") or {}
+    )
+    if not isinstance(raw_changed_lines, dict) or not isinstance(raw_ranges, dict):
+        return []
+
+    changed_lines_by_path: dict[str, list[int]] = {}
+    for raw_p, lines in raw_changed_lines.items():
+        norm_p = _normalize_repo_path(raw_p)
+        if norm_p and isinstance(lines, (list, tuple, set)):
+            changed_lines_by_path[norm_p] = [int(ln) for ln in lines if isinstance(ln, int)]
+
+    ranges_by_path: dict[str, list[tuple[int, int]]] = {}
+    for raw_p, spans in raw_ranges.items():
+        norm_p = _normalize_repo_path(raw_p)
+        if not norm_p or not isinstance(spans, (list, tuple)):
+            continue
+        parsed_spans: list[tuple[int, int]] = []
+        for span in spans:
+            if isinstance(span, (list, tuple)) and len(span) >= 2:
+                with contextlib.suppress(TypeError, ValueError):
+                    parsed_spans.append((int(span[0]), int(span[1])))
+        if parsed_spans:
+            ranges_by_path[norm_p] = parsed_spans
+
+    missed: list[str] = []
+    for p in read_changed:
+        target_lines = changed_lines_by_path.get(p)
+        file_spans = ranges_by_path.get(p)
+        if not target_lines or not file_spans:
+            continue
+        uncovered = [
+            ln for ln in target_lines if not any(start <= ln <= end for start, end in file_spans)
+        ]
+        if uncovered:
+            missed.append(f"{p} (lines {_format_line_ranges(uncovered)})")
+    return missed
+
+
 def _check_investigation_coverage(state: Any) -> str | None:
     """Return a corrective error message if code-audit exploration is incomplete, else None."""
     investigative_tools = {"read_file", "search_files"}
@@ -790,6 +861,7 @@ def _check_investigation_coverage(state: Any) -> str | None:
     required_reads = min(len(changed_code), 3)
     read_changed = [p for p in changed_code if p in investigated_set]
     unread_changed = [p for p in changed_code if p not in investigated_set]
+    missed_hunks = _find_uncovered_changed_files(read_changed, state)
     has_cross_file_check = bool(search_queries) or any(p not in seen_code for p in investigated_set)
 
     gaps: list[str] = []
@@ -797,6 +869,11 @@ def _check_investigation_coverage(state: Any) -> str | None:
         gaps.append(
             f"read remaining modified source file(s) with `read_file` "
             f"({len(read_changed)}/{required_reads} inspected; missing: {', '.join(unread_changed[:5])})"
+        )
+    if missed_hunks:
+        gaps.append(
+            f"read the modified hunk lines in {', '.join(missed_hunks[:5])} using `read_file` "
+            "(omit `max_lines` or pass `start_line` covering those changed lines)"
         )
     if not has_cross_file_check:
         gaps.append(
@@ -947,6 +1024,19 @@ async def before_tool_callback(
             inv_files = tool_context.state.setdefault("investigated_files", [])
             if isinstance(inv_files, list) and norm_file not in inv_files:
                 inv_files.append(norm_file)
+            start_val = args.get("start_line")
+            max_val = args.get("max_lines")
+            start_ln = int(start_val) if isinstance(start_val, int) and start_val >= 1 else 1
+            end_ln = (
+                start_ln + int(max_val) - 1 if isinstance(max_val, int) and max_val >= 1 else 10**9
+            )
+            ranges_map = tool_context.state.setdefault("investigated_file_ranges", {})
+            if isinstance(ranges_map, dict):
+                spans = ranges_map.setdefault(norm_file, [])
+                if isinstance(spans, list):
+                    span = [start_ln, end_ln]
+                    if span not in spans:
+                        spans.append(span)
     elif tool.name == "search_files" and isinstance(args, dict):
         pattern_val = str(args.get("pattern") or "").strip()
         if pattern_val:

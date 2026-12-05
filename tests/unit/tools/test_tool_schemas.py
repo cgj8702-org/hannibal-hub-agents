@@ -11,6 +11,7 @@ from webhook_agent.tools.schemas import (
     ListDirInput,
     ReadFileInput,
     ReviewInput,
+    RunPytestInput,
     SearchFilesInput,
 )
 
@@ -177,6 +178,15 @@ def test_search_files_input():
         SearchFilesInput.model_validate({"pattern": ""})
 
 
+def test_run_pytest_input():
+    inp = RunPytestInput.model_validate({"path": "tests/unit/test_foo.py", "k": "test_bar"})
+    assert inp.test_paths == ["tests/unit/test_foo.py"]
+    assert inp.keyword == "test_bar"
+
+    with pytest.raises(ValidationError):
+        RunPytestInput.model_validate({"test_paths": []})
+
+
 def test_tool_input_schemas_registry():
     assert "read_file" in TOOL_INPUT_SCHEMAS
     assert "list_dir" in TOOL_INPUT_SCHEMAS
@@ -184,6 +194,7 @@ def test_tool_input_schemas_registry():
     assert "review" in TOOL_INPUT_SCHEMAS
     assert "create_issue" in TOOL_INPUT_SCHEMAS
     assert "search_files" in TOOL_INPUT_SCHEMAS
+    assert "run_pytest" in TOOL_INPUT_SCHEMAS
     assert "get_commit_diff" not in TOOL_INPUT_SCHEMAS
     assert "add_label" not in TOOL_INPUT_SCHEMAS
     assert "update_issue" not in TOOL_INPUT_SCHEMAS

@@ -29,12 +29,21 @@ __all__ = [
     "DepletedModelRegistry",
     "get_active_model",
     "get_model_chain",
+    "get_review_model_chain",
     "is_gemini_3_plus",
 ]
 
 # ---------------------------------------------------------------------------
 # Chain Resolution & Event Selection
 # ---------------------------------------------------------------------------
+
+FREE_TIER_REVIEW_CHAIN: list[str] = [
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+]
 
 FREE_TIER_DEFAULT_CHAIN: list[str] = [
     "gemini-3.1-flash-lite",
@@ -44,6 +53,28 @@ FREE_TIER_DEFAULT_CHAIN: list[str] = [
     "gemini-3.6-flash",
     "gemini-3.5-flash",
 ]
+
+_DOCS_ONLY_EXTENSIONS: tuple[str, ...] = (
+    ".md",
+    ".markdown",
+    ".txt",
+    ".rst",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".svg",
+)
+
+_FORMAL_REVIEW_CANONICALS: frozenset[str] = frozenset(
+    {
+        "pull_request.opened",
+        "pull_request.synchronize",
+        "pull_request.reopened",
+        "pull_request.ready_for_review",
+        "pull_request_review_requested",
+    }
+)
 
 PAID_TIER_DEFAULT_CHAIN: list[str] = [
     "gemini-3.1-flash-lite",
@@ -68,45 +99,19 @@ DEEP_REASONING_KEYWORDS: tuple[str, ...] = (
 )
 
 
-def get_model_chain(estimated_tokens: int | None = None) -> list[str]:
-    """Build ordered list of fallback models sorted by capacity, TPM bandwidth, and tier.
-
-    Filters out models currently marked as depleted in _DEPLETED_MODEL_REGISTRY.
-    See docs/MODEL_CHAIN.md for the canonical reference.
-
-    Args:
-        estimated_tokens: Optional token estimate of the prompt/payload.
-            If provided and > GEMMA_FREE_TIER_MAX_INPUT_TOKENS (10k tokens),
-            Gemma models are excluded to prevent 429 RESOURCE_EXHAUSTED TPM blocks.
-
-    Free Tier Chain (250k TPM High-Bandwidth):
-        1. gemini-3.5-flash-lite (500 RPD / 250k TPM)
-        2. gemini-3.1-flash-lite (500 RPD / 250k TPM)
-        3. gemini-3.8-flash (20 RPD / 250k TPM)
-        4. gemini-3.7-flash (20 RPD / 250k TPM)
-        5. gemini-3.6-flash (20 RPD / 250k TPM)
-        6. gemini-3.5-flash (20 RPD / 250k TPM)
-        7. gemini-2.5-flash-lite (20 RPD / 250k TPM)
-        8. gemini-2.5-flash (20 RPD / 250k TPM)
-        9. gemma-4-31b-it (14,400 RPD / 16k TPM, token-gated <= 10k)
-        10. gemma-4-26b-a4b-it (14,400 RPD / 16k TPM, token-gated <= 10k)
-
-    Paid Tier Chain (3.x High-Bandwidth & 4M TPM Optimized):
-        1. gemini-3.5-flash-lite (150,000 RPD / 4M TPM)
-        2. gemini-3.1-flash-lite (150,000 RPD / 4M TPM)
-        3. gemini-3.8-flash (10,000 RPD / 2M TPM) - Secondary reasoning fallback ($1.50/1M in)
-        4. gemini-3.7-flash (10,000 RPD / 2M TPM)
-        5. gemini-3.6-flash (10,000 RPD / 2M TPM)
-        6. gemini-3.5-flash (10,000 RPD / 2M TPM)
-        7. gemini-2.5-pro (1,000 RPD / 2M TPM) - High-end reasoning escalation ($1.25/1M in)
-        8. gemini-2.5-flash (10,000 RPD / 1M TPM)
-    """
+def _resolve_chain_for_mode(
+    estimated_tokens: int | None = None,
+    *,
+    for_review: bool = False,
+) -> list[str]:
+    """Resolve candidate model fallback chain for general or formal-review execution."""
     active_tier = _resolve_tier()
-    default_primary = "gemini-3.1-flash-lite"
     if active_tier == "paid":
+        default_primary = "gemini-3.5-flash" if for_review else "gemini-3.1-flash-lite"
         default_chain = list(PAID_TIER_DEFAULT_CHAIN)
     else:
-        default_chain = list(FREE_TIER_DEFAULT_CHAIN)
+        default_primary = "gemini-3.7-flash" if for_review else "gemini-3.1-flash-lite"
+        default_chain = list(FREE_TIER_REVIEW_CHAIN if for_review else FREE_TIER_DEFAULT_CHAIN)
         if estimated_tokens is None or estimated_tokens <= GEMMA_FREE_TIER_MAX_INPUT_TOKENS:
             default_chain.extend(
                 [
@@ -152,60 +157,88 @@ def get_model_chain(estimated_tokens: int | None = None) -> list[str]:
     available = _DEPLETED_MODEL_REGISTRY.filter_chain(deduped)
     final_chain = available if available else deduped
     logger.debug(
-        "Resolved %s model chain (tokens=%s): %s",
+        "Resolved %s%s model chain (tokens=%s): %s",
         active_tier,
+        " [review]" if for_review else "",
         estimated_tokens,
         final_chain,
     )
     return final_chain
 
 
+def get_model_chain(
+    estimated_tokens: int | None = None,
+    *,
+    for_review: bool = False,
+) -> list[str]:
+    """Build ordered list of fallback models sorted by capacity, TPM bandwidth, and tier."""
+    return _resolve_chain_for_mode(estimated_tokens=estimated_tokens, for_review=for_review)
+
+
+def get_review_model_chain(estimated_tokens: int | None = None) -> list[str]:
+    """Build ordered fallback chain prioritizing reasoning-capable Flash models for code reviews."""
+    return _resolve_chain_for_mode(estimated_tokens=estimated_tokens, for_review=True)
+
+
+def _is_docs_only_payload(raw: Any) -> bool:
+    """Return True when changed_files is non-empty and all modified files are docs or binary assets."""
+    if not isinstance(raw, dict):
+        return False
+    changed = raw.get("changed_files")
+    if not isinstance(changed, list) or not changed:
+        return False
+    return all(str(path).lower().endswith(_DOCS_ONLY_EXTENSIONS) for path in changed)
+
+
 def _select_model_for_event(event_data: dict[str, Any]) -> str:
     """Select appropriate model based on event type, active tier, and content commands.
 
-    On Free Tier, defaults primary to gemini-3.5-flash-lite (500 RPD) to protect gemini-3.8-flash (20 RPD).
-    On Paid Tier, defaults primary to gemini-3.5-flash-lite (150,000 RPD) for high-volume stability.
-    Routes heavy workloads (pull_request.opened, slash commands, @mentions)
-    to the primary model, and routine lifecycle events to the lightweight model.
+    On Free Tier, formal code reviews default to gemini-3.7-flash (cascading through
+    3.6-flash and 3.5-flash) while docs-only PRs, plain mentions, and lifecycle events
+    stay on gemini-3.5-flash-lite to conserve Flash RPD quota.
+    On Paid Tier, formal code reviews use gemini-3.5-flash (or 3.8-flash on heavy diffs),
+    and routine events default to gemini-3.5-flash-lite.
     """
     active_tier = _resolve_tier()
+    raw = event_data.get("raw_payload", {})
+    docs_only = _is_docs_only_payload(raw)
+    explicit_primary = os.environ.get("PRIMARY_MODEL") or os.environ.get("GEMMA_MODEL")
+
     default_primary = "gemini-3.5-flash" if active_tier == "paid" else "gemini-3.5-flash-lite"
-    default_lightweight = "gemini-3.5-flash-lite"
-    primary = os.environ.get(
-        "PRIMARY_MODEL",
-        os.environ.get("GEMMA_MODEL", default_primary),
+    default_review_primary = (
+        "gemini-3.5-flash"
+        if active_tier == "paid"
+        else ("gemini-3.5-flash-lite" if docs_only else "gemini-3.7-flash")
     )
+    default_lightweight = "gemini-3.5-flash-lite"
+
+    primary = explicit_primary or default_primary
+    review_primary = explicit_primary or default_review_primary
     lightweight = os.environ.get(
         "LIGHTWEIGHT_MODEL",
         os.environ.get("GEMMA_LIGHTWEIGHT_MODEL", default_lightweight),
     )
 
-    # Fixed: Use the dynamic constant from constants.py, but the test expects
-    # the env var override to still work. Since ENABLE_DYNAMIC_MODEL_ROUTING is now a
-    # constant "1", the 'if' block is skipped.
-    # To fix the test, we must ensure the code still honors the env var if present,
-    # OR we change the test to use the constant.
-    # Let's make it honor env var first, fallback to constant.
     from webhook_agent.constants import ENABLE_DYNAMIC_MODEL_ROUTING as DEFAULT_ROUTING
 
+    is_formal_review = False
     routing_enabled = os.environ.get("ENABLE_DYNAMIC_MODEL_ROUTING", DEFAULT_ROUTING)
     if routing_enabled not in ("1", "true", "True"):
         target = primary
     else:
         canonical = event_data.get("canonical", "")
-        raw = event_data.get("raw_payload", {})
-
-        pr_diff_text = str(raw.get("pr_diff") or "")
+        pr_diff_text = str(raw.get("pr_diff") or "") if isinstance(raw, dict) else ""
         est_diff_tokens = len(pr_diff_text) // 4 if pr_diff_text else 0
 
-        if canonical in ("pull_request.opened", "pull_request.synchronize"):
+        if canonical in _FORMAL_REVIEW_CANONICALS:
+            is_formal_review = not docs_only
             if active_tier == "paid" and est_diff_tokens > PAYLOAD_HEAVY_THRESHOLD_TOKENS:
                 target = "gemini-3.8-flash"
             else:
-                target = primary
+                target = review_primary
         elif canonical.startswith(("issue_comment.", "pull_request_review_comment.")):
             comment_body = ""
-            if isinstance(raw.get("comment"), dict):
+            if isinstance(raw, dict) and isinstance(raw.get("comment"), dict):
                 comment_body = raw["comment"].get("body") or ""
 
             from webhook_agent.core.commands import has_review_slash_command
@@ -214,7 +247,10 @@ def _select_model_for_event(event_data: dict[str, Any]) -> str:
             if any(kw in cb_lower for kw in DEEP_REASONING_KEYWORDS):
                 deep_primary = "gemini-2.5-pro" if active_tier == "paid" else "gemini-3.8-flash"
                 target = os.environ.get("DEEP_REASONING_MODEL", deep_primary)
-            elif has_review_slash_command(comment_body) or "@hannibal-hub-agents" in cb_lower:
+            elif has_review_slash_command(comment_body):
+                is_formal_review = not docs_only
+                target = review_primary
+            elif "@hannibal-hub-agents" in cb_lower:
                 target = primary
             else:
                 target = lightweight
@@ -222,7 +258,13 @@ def _select_model_for_event(event_data: dict[str, Any]) -> str:
             target = lightweight
 
     if _DEPLETED_MODEL_REGISTRY.is_depleted(target):
-        chain = get_model_chain()
+        if is_formal_review:
+            try:
+                chain = get_model_chain(for_review=True)
+            except TypeError:
+                chain = get_model_chain()
+        else:
+            chain = get_model_chain()
         target = chain[0] if chain else target
 
     return target

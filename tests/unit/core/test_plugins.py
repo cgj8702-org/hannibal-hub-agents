@@ -339,8 +339,8 @@ def test_sanitize_markdown_text_negative_cases() -> None:
 
 @pytest.mark.anyio
 async def test_webhook_history_pruning_compacts_turn_0_on_multi_turn() -> None:
-    """Verify bulky diffs and AST dumps in Turn 0 are distilled when len(contents) > 1."""
-    plugin = WebhookHistoryPruningPlugin(max_events=10)
+    """Verify bulky diffs and AST dumps in Turn 0 compact only past threshold while preserving prior findings."""
+    plugin = WebhookHistoryPruningPlugin(max_events=10, compact_threshold_chars=4000)
     ctx = MagicMock()
     req = MagicMock()
 
@@ -353,7 +353,8 @@ async def test_webhook_history_pruning_compacts_turn_0_on_multi_turn() -> None:
         + ("def scope(): pass\n" * 200)
         + "\n### 📊 Deterministic Pre-Audit Dossier\n"
         + ("table info\n" * 100)
-        + "\n### Verification Instructions\n"
+        + "\n### 📋 Pre-Fetched Prior Review Findings to Verify\n"
+        "* Keep checking this prior bug\n" + "\n### Verification Instructions\n"
         "Submit review."
     )
     turn0 = MagicMock()
@@ -369,7 +370,39 @@ async def test_webhook_history_pruning_compacts_turn_0_on_multi_turn() -> None:
 
     await plugin.before_model_callback(callback_context=ctx, llm_request=req)
 
-    # Turn 0 text was compacted
+    # Turn 0 text was compacted while preserving prior review findings & instructions
     assert len(turn0_part.text) < original_len
     assert "Context distilled for follow-up turns" in turn0_part.text
+    assert "### 📋 Pre-Fetched Prior Review Findings to Verify" in turn0_part.text
+    assert "Keep checking this prior bug" in turn0_part.text
     assert "### Verification Instructions" in turn0_part.text
+
+
+@pytest.mark.anyio
+async def test_pruning_plugins_preserve_normal_review_context() -> None:
+    """Normal-size Turn 0 prompts and read_file outputs must not be pruned mid-review."""
+    history_plugin = WebhookHistoryPruningPlugin(max_events=24, compact_threshold_chars=200_000)
+    turn0_part = MagicMock()
+    turn0_text = "### 🔍 Surgical AST Enclosing Scopes\n" + ("def fn(): pass\n" * 400)
+    turn0_part.text = turn0_text
+    req = MagicMock()
+    req.contents = [MagicMock(parts=[turn0_part]), MagicMock(parts=[MagicMock(text="Turn 1")])]
+
+    await history_plugin.before_model_callback(callback_context=MagicMock(), llm_request=req)
+    assert turn0_part.text == turn0_text
+
+    tool_plugin = ToolOutputPruningPlugin(
+        protect_recent_turns=1,
+        min_part_tokens=10,
+        min_reclaim_tokens=50,
+        min_total_context_tokens=120_000,
+    )
+    stale_tool_event = _make_tool_event("read_file", "X" * 1000)
+    events = [stale_tool_event, _make_user_event("Turn 1"), _make_user_event("Turn 2")]
+    ctx = MagicMock()
+    ctx._invocation_context.session.events = events
+    req_small = MagicMock()
+    req_small.contents = ["small context"]
+
+    await tool_plugin.before_model_callback(callback_context=ctx, llm_request=req_small)
+    assert stale_tool_event.content.parts[0].function_response.response == "X" * 1000

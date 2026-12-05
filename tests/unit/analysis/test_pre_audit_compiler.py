@@ -110,32 +110,30 @@ def test_compile_pre_audit_dossier_paid_tier_full_files_inclusion(
 def test_compile_pre_audit_dossier_free_tier_bounds_compact_full_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify free tier embeds up to 3 compact (<=120 line) files under 12KB and excludes large files."""
+    """Verify free tier embeds up to 5 compact (<=300 line) files under 48KB and excludes large files."""
     monkeypatch.setattr("webhook_agent.analysis.pre_audit_compiler._resolve_tier", lambda: "free")
 
     src_dir = tmp_path / "src"
     src_dir.mkdir(parents=True)
-    for i in range(4):
+    for i in range(6):
         (src_dir / f"small_{i}.py").write_text(f"def f_{i}():\n    return {i}\n", encoding="utf-8")
-    (src_dir / "too_long.py").write_text("\n".join(["x = 1"] * 130), encoding="utf-8")
+    (src_dir / "too_long.py").write_text("\n".join(["x = 1"] * 310), encoding="utf-8")
 
     env = LocalEnvironment(tmp_path)
     with use_environment(env):
         dossier = compile_pre_audit_dossier(
             changed_files=[
                 "src/too_long.py",
-                "src/small_0.py",
-                "src/small_1.py",
-                "src/small_2.py",
-                "src/small_3.py",
+                *(f"src/small_{i}.py" for i in range(6)),
             ],
             pr_diff_text="",
             event_data={},
         )
 
-    assert dossier.full_files_included == 3
+    assert dossier.full_files_included == 5
     assert "Full Source File Context (Compact Workspace Mode)" in dossier.dossier_markdown
     assert "#### `src/small_0.py`" in dossier.dossier_markdown
+    assert "#### `src/small_5.py`" not in dossier.dossier_markdown
     assert "#### `src/too_long.py`" not in dossier.dossier_markdown
     assert "Evaluated Status`: `PASS`" not in dossier.dossier_markdown
 

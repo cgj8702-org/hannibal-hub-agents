@@ -124,7 +124,7 @@ def read_file(
         file_path: Path to the file in the repository.
         ref: Branch name, tag, or commit SHA. Defaults to the repo default branch.
         start_line: 1-based line to start from. Defaults to the first line.
-        max_lines: Maximum number of lines to return. Defaults to the whole file.
+        max_lines: Optional maximum lines to return. Omit to read the full file; when slicing large files, pass ``start_line`` around modified hunks so all changed lines are inspected.
 
     Returns:
         Header plus line-numbered content, or an error string.

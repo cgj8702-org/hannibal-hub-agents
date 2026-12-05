@@ -793,6 +793,17 @@ def test_build_thinking_config_model_families(monkeypatch: pytest.MonkeyPatch) -
     assert g3_fallback is not None
     assert g3_fallback.thinking_level == genai_types.ThinkingLevel.MEDIUM
 
+    # Full Flash/Pro models default to HIGH thinking level when env unset
+    monkeypatch.delenv("AUDITOR_THINKING_LEVEL", raising=False)
+    g3_flash = build_thinking_config("gemini-3.7-flash")
+    assert g3_flash is not None
+    assert g3_flash.thinking_level == genai_types.ThinkingLevel.HIGH
+    assert g3_flash.include_thoughts is True
+
+    g3_flash_conv = build_thinking_config("gemini-3.7-flash", conversational=True)
+    assert g3_flash_conv is not None
+    assert g3_flash_conv.thinking_level == genai_types.ThinkingLevel.LOW
+
 
 @pytest.mark.anyio
 async def test_before_tool_callback_create_issue_gating_blocks_when_disallowed() -> None:
@@ -1248,5 +1259,81 @@ async def test_before_tool_callback_skips_section_gate_without_tracked_state_or_
     }
     assert (
         await before_tool_callback(submit_tool, {"pr_number": 99, "report": {}}, untracked_ctx)
+        is None
+    )
+
+
+@pytest.mark.anyio
+async def test_before_tool_callback_blocks_partial_top_of_file_read_missing_hunks() -> None:
+    """Reading only lines 1-150 of a modified file must fail Investigation Gate when diff hunks sit later."""
+    from unittest.mock import MagicMock
+
+    from webhook_agent.core.callbacks import before_tool_callback
+    from webhook_agent.core.policy import Mode
+
+    ctx = MagicMock()
+    ctx.state = {
+        "agent_mode": Mode.FORMAL_AUDIT,
+        "is_code_audit": True,
+        "tools_executed": [],
+        "investigated_files": [],
+        "investigated_file_ranges": {},
+        "search_queries": [],
+        "deterministic_changed_files": ["src/normalizer.py"],
+        "deterministic_changed_lines": {"src/normalizer.py": [491, 911]},
+    }
+
+    read_tool = MagicMock()
+    read_tool.name = "read_file"
+    search_tool = MagicMock()
+    search_tool.name = "search_files"
+    submit_tool = MagicMock()
+    submit_tool.name = "submit_initial_review"
+
+    assert await before_tool_callback(search_tool, {"pattern": "normalize_sync"}, ctx) is None
+    assert (
+        await before_tool_callback(
+            read_tool,
+            {"file_path": "src/normalizer.py", "start_line": 1, "max_lines": 150},
+            ctx,
+        )
+        is None
+    )
+
+    blocked_first = await before_tool_callback(
+        submit_tool, {"pr_number": 77, "report": _complete_report()}, ctx
+    )
+    assert blocked_first is not None
+    assert "491, 911" in blocked_first["error"]
+
+    # Covering line 491 still leaves line 911 uncovered
+    assert (
+        await before_tool_callback(
+            read_tool,
+            {"file_path": "src/normalizer.py", "start_line": 485, "max_lines": 20},
+            ctx,
+        )
+        is None
+    )
+    blocked_second = await before_tool_callback(
+        submit_tool, {"pr_number": 77, "report": _complete_report()}, ctx
+    )
+    assert blocked_second is not None
+    assert "911" in blocked_second["error"]
+    assert "491" not in blocked_second["error"]
+
+    # Covering line 911 satisfies full hunk coverage
+    assert (
+        await before_tool_callback(
+            read_tool,
+            {"file_path": "src/normalizer.py", "start_line": 900, "max_lines": 30},
+            ctx,
+        )
+        is None
+    )
+    assert (
+        await before_tool_callback(
+            submit_tool, {"pr_number": 77, "report": _complete_report()}, ctx
+        )
         is None
     )

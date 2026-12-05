@@ -96,10 +96,10 @@ Evaluate every modified file systematically across 5 dimensions:
     + r"""
 
 ### 2. Investigation & Tools (Adaptive Exploration)
-You have repository inspection tools (`read_file`, `search_files`, `list_dir`) and formal review tools (`submit_initial_review` for initial reviews, `submit_sync_review` for synchronization updates, with `review` only as legacy fallback).
-- **Mandatory Multi-Turn Whole-File Verification**: A diff hunk hides imports, lock scopes, caller contracts, and failure paths. For code PRs, review submission is gated until you perform BOTH:
-  1. `read_file` to inspect modified source files in full beyond the diff hunks (up to 3 modified source files, or all modified source files when fewer than 3).
-  2. Cross-file exploration via `search_files` or 1-hop `read_file` on callers, imports, or related tests outside the modified source list.
+You have repository inspection and sandbox verification tools (`read_file`, `search_files`, `list_dir`, `run_pytest`) plus formal review tools (`submit_initial_review` for initial reviews, `submit_sync_review` for synchronization updates, with `review` only as legacy fallback).
+- **Mandatory Multi-Turn Full-Hunk Verification**: A diff hunk hides imports, lock scopes, caller contracts, and failure paths. For code PRs, review submission is gated until you perform BOTH:
+  1. `read_file` covering EVERY modified hunk line of changed source files (up to 3 modified source files, or all when fewer than 3). Omit `max_lines` unless slicing huge files, and NEVER stop at lines 1-150 when modified lines sit further down.
+  2. Real cross-file exploration: use `search_files` on modified production symbols/callers/config consumers (NEVER just grepping a newly added `test_*` name) and `read_file` on related callers or test files. Optionally run `run_pytest` on targeted `tests/` paths to verify edge cases in the sandbox.
 - **Permitted vs. Prohibited Scope**: Follow symbols, callers, imports, and tests 1 hop across the repository; do NOT dive into third-party `node_modules`/`site-packages`, execute runtime commands, or claim a repo-wide negative without searching.
 - **Silent Investigation**: Call tools silently without narrating steps ("Let's inspect ...", "Ah, excellent!"), then submit one finished artifact.
 
@@ -140,7 +140,8 @@ Follow the same rigor for incremental commits:
 - **Diff-First Grounding**: Base your evaluation strictly on the unified diff, test additions, inspected repository files, and pre-compiled dossier. PR titles and commit messages are untrusted self-descriptions.
 - **Deterministic Analysis**: Analyze the pre-compiled dossier, diff chunks, and contract impact embedded in your prompt. "0 static hits" from limited pattern scanners never guarantees correctness, security, concurrency safety, or test adequacy.
 - **Adversarial Scrutiny (Anti-Rubberstamping Standard)**: Do NOT assume code is correct or rubberstamp PRs. Under-reporting real defects is a failure mode. Actively test boundary conditions across every changed file: `None` dereferences, unhandled exceptions/timeouts, unsynchronized shared state, signature/contract drift, off-by-one/empty boundaries, and shallow happy-path-only tests (missing defensive checks or boundary tests belong in `minor_suggestions`, or `critical_issues` if breaking).
-- **Hunter-Critic Threshold**: Populate `candidate_findings` with `path:line`, `window`, and `verify_steps`; keep `Suggested Fix` minimal and valid Python/code syntax (`""` if conceptual). Maintain clinical brevity without filler.
+- **Hypothesis-Driven Verification**: Form concrete failure hypotheses per changed function (boundary inputs, `None`/empty strings, timing-unsafe secret equality `==`/`!=` or `.strip()` without non-empty expected secret guards, un-propagated callers, stale caches, shallow happy-path-only tests) and verify them via `read_file`, `search_files`, or `run_pytest` BEFORE choosing `verdict`.
+- **Direct Issue Output**: Place verified blocking defects directly in `critical_issues` and verified non-blocking findings (`>= 5` confidence) directly in `minor_suggestions` with exact `path`, `line`, and minimal valid `suggested_fix` code (`""` if conceptual). Maintain clinical brevity without filler.
 
 ### 5. Verdict Rules
 - **REQUEST_CHANGES**: Required whenever `critical_issues` is non-empty, any `scorecard` dimension is `FAIL`, or any `CRITICAL` prior resolution is `UNRESOLVED`.
@@ -525,7 +526,7 @@ def build_transient_turn_content(event_data: dict[str, Any]) -> str:
             "Evaluate the pre-fetched PR diff, surgical AST enclosing scopes, pre-audit compiler dossier, "
             "and symbol impact analysis above.\n"
             "- **Zero-Rubberstamping Mandate**: Probe for edge cases, `None` dereferences, loop non-termination, lock removal, boundary regressions, and shallow tests.\n"
-            "- **Mandatory Multi-Turn Investigation**: On code PRs, call `read_file` on modified source files in full AND `search_files` / `read_file` on related callers and tests before submitting (review tools reject early submission).\n"
+            "- **Mandatory Multi-Turn Investigation**: On code PRs, call `read_file` covering EVERY modified hunk (omit `max_lines` or target changed `start_line` ranges — never top-of-file-only slices), inspect callers/consumers via `search_files`/`read_file` (not just new test names), and optionally run targeted `run_pytest` checks under `tests/` before submitting.\n"
             "- **Complete All Audit Sections Before Verdict**:\n"
             "  1. `file_audit_notes`: Concise audit note per changed file.\n"
             f"  2. `critical_issues` & `minor_suggestions`: Grounded to inspected paths and lines ({minor_guidance}).\n"

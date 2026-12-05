@@ -8,7 +8,11 @@ binary extension skipping, file size limits, regex pattern matching, and snippet
 from __future__ import annotations
 
 import json
+import os
+import re
 import shlex
+import sys
+from pathlib import Path
 from typing import Any
 
 from webhook_agent.environment.context import active_environment
@@ -230,3 +234,107 @@ async def search_files(
         return {"matches": [], "total": 0}
     except json.JSONDecodeError as exc:
         return {"error": f"Failed parsing search JSON output: {exc}", "matches": [], "total": 0}
+
+
+_PYTEST_MAX_PATHS = 5
+_PYTEST_MAX_OUTPUT_CHARS = 6000
+_PYTEST_TIMEOUT_SECONDS = 30.0
+_PYTEST_KEYWORD_RE = re.compile(r"^[A-Za-z0-9_ ()]{1,120}$")
+
+
+def _bound_pytest_output(text: str, limit: int = _PYTEST_MAX_OUTPUT_CHARS) -> str:
+    """Truncate long pytest output cleanly while retaining the failure summary tail."""
+    if len(text) <= limit:
+        return text
+    head_len = limit // 3
+    tail_len = limit - head_len - 40
+    return text[:head_len].rstrip() + "\n... [output truncated] ...\n" + text[-tail_len:].lstrip()
+
+
+async def run_pytest(
+    test_paths: list[str],
+    keyword: str | None = None,
+) -> str:
+    """Execute targeted unit tests inside the isolated PR sandbox using pytest.
+
+    Args:
+        test_paths: 1-5 relative test file or directory paths strictly inside ``tests/``.
+        keyword: Optional pytest ``-k`` substring expression (alphanumeric, underscores, spaces).
+
+    Returns:
+        Formatted exit code and pytest output, or an error string.
+    """
+    enable_val = os.environ.get("ENABLE_SANDBOX_PYTEST", "1").strip().lower()
+    if enable_val in ("0", "false", "no", "off"):
+        return "Error: Sandbox pytest execution is disabled via ENABLE_SANDBOX_PYTEST=0."
+
+    if not isinstance(test_paths, list) or not test_paths:
+        return "Error: Provide 1-5 test paths strictly under tests/."
+    if len(test_paths) > _PYTEST_MAX_PATHS:
+        return f"Error: At most {_PYTEST_MAX_PATHS} test paths may be passed per run_pytest call."
+
+    target_env = active_environment()
+    real_root = Path(os.path.realpath(target_env.root))
+    tests_root = (real_root / "tests").resolve()
+    if not tests_root.is_dir():
+        return "Error: No tests/ directory found in PR workspace."
+
+    rel_targets: list[str] = []
+    for raw_path in test_paths:
+        clean = str(raw_path or "").strip()
+        if not clean or clean.startswith("-"):
+            return f"Error: Invalid test path '{raw_path}'."
+        resolved = target_env.resolve_path(clean)
+        if resolved is None:
+            return f"Error: Access denied: test path '{raw_path}' escapes sandbox root."
+        real_target = Path(os.path.realpath(resolved))
+        if real_target != tests_root and tests_root not in real_target.parents:
+            return f"Error: Access denied: '{raw_path}' must reside inside tests/."
+        if not real_target.exists():
+            return f"Error: Test path not found inside tests/: '{raw_path}'."
+        if real_target.is_file() and real_target.suffix != ".py":
+            return f"Error: Only Python test files (.py) or test directories are allowed: '{raw_path}'."
+        rel_targets.append(real_target.relative_to(real_root).as_posix())
+
+    clean_kw = str(keyword).strip() if keyword is not None else ""
+    if clean_kw:
+        if clean_kw.startswith("-") or not _PYTEST_KEYWORD_RE.fullmatch(clean_kw):
+            return (
+                "Error: Invalid keyword filter; use only letters, digits, underscores, "
+                "spaces, and parentheses (1-120 chars)."
+            )
+
+    cmd_parts = [
+        shlex.quote(sys.executable),
+        "-m",
+        "pytest",
+        "-o",
+        "addopts=",
+        "--tb=short",
+        "-q",
+    ]
+    if clean_kw:
+        cmd_parts.extend(["-k", shlex.quote(clean_kw)])
+    cmd_parts.append("--")
+    cmd_parts.extend(shlex.quote(p) for p in rel_targets)
+
+    src_dir = real_root / "src"
+    pythonpath = f"{src_dir}{os.pathsep}{real_root}" if src_dir.is_dir() else str(real_root)
+    result = await target_env.execute(
+        " ".join(cmd_parts),
+        timeout=_PYTEST_TIMEOUT_SECONDS,
+        env_vars={"PYTHONPATH": pythonpath, "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+
+    combined = "\n".join(
+        part.strip() for part in (result.stdout, result.stderr) if part and part.strip()
+    )
+    bounded = _bound_pytest_output(combined or "(no output)")
+    status_label = "PASSED" if result.exit_code == 0 else f"FAILED (exit={result.exit_code})"
+    header = f"pytest {' '.join(rel_targets)} -> {status_label}"
+    if "ModuleNotFoundError" in combined or "No module named" in combined:
+        header += (
+            "\nNote: A missing module in the isolated sandbox may reflect dependencies external "
+            "to the worker runtime; record unverified runtime behavior in `context_gaps`."
+        )
+    return f"{header}\n{bounded}"

@@ -64,10 +64,15 @@ def get_auditor_thinking_budget() -> int:
         return DEFAULT_AUDITOR_THINKING_BUDGET
 
 
-def get_auditor_thinking_level() -> genai_types.ThinkingLevel:
-    """Return configured native ThinkingLevel for Gemini 3+ auditor calls, defaulting to MEDIUM."""
-    raw = os.environ.get("AUDITOR_THINKING_LEVEL", DEFAULT_AUDITOR_THINKING_LEVEL).strip().upper()
-    return _VALID_THINKING_LEVELS.get(raw, genai_types.ThinkingLevel.MEDIUM)
+def get_auditor_thinking_level(model_name: str | None = None) -> genai_types.ThinkingLevel:
+    """Return native ThinkingLevel for Gemini 3+ auditor calls (HIGH for Flash/Pro, MEDIUM for -lite)."""
+    clean = (model_name or "").replace("models/", "").strip().lower()
+    raw = os.environ.get("AUDITOR_THINKING_LEVEL", "").strip().upper()
+    if raw:
+        return _VALID_THINKING_LEVELS.get(raw, genai_types.ThinkingLevel.MEDIUM)
+    if clean and "lite" not in clean:
+        return genai_types.ThinkingLevel.HIGH
+    return genai_types.ThinkingLevel.MEDIUM
 
 
 def build_thinking_config(
@@ -79,6 +84,8 @@ def build_thinking_config(
 
     - Gemini 3+ models use native ``thinking_level`` with ``include_thoughts=True``
       (never setting ``thinking_budget`` simultaneously, which causes HTTP 400).
+      Full Flash/Pro code-audit models default to ``HIGH``; ``-lite`` models
+      default to ``MEDIUM``.
     - Gemma models do not support ``thinking_config`` and receive ``None``.
     - Legacy Gemini 2.5 models use ``thinking_budget`` with ``include_thoughts=True``.
     """
@@ -86,7 +93,11 @@ def build_thinking_config(
     if "gemma" in clean:
         return None
     if is_gemini_3_plus(model_name):
-        level = genai_types.ThinkingLevel.LOW if conversational else get_auditor_thinking_level()
+        level = (
+            genai_types.ThinkingLevel.LOW
+            if conversational
+            else get_auditor_thinking_level(model_name)
+        )
         return genai_types.ThinkingConfig(
             include_thoughts=True,
             thinking_level=level,
