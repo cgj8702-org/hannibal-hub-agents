@@ -1,33 +1,32 @@
 # Review Rules — Hannibal Hub
 
-Single source of truth for automated PR code reviews in Hannibal Hub.
+Summary of automated PR review rules enforced at runtime by `src/webhook_agent/core/prompts.py`, `src/webhook_agent/analysis/`, and `src/webhook_agent/review/`.
 
 ---
 
-## 1. What to Hunt (Observable Defects Only)
+## 1. What to Hunt (Verified Code & Contract Defects)
 
-A finding MUST point to something directly visible in the diff at the line anchored.
+Every finding MUST cite verified files and line numbers (`path:line`) anchored to the PR diff or 1-hop repository inspection (`read_file` / `search_files`):
 
 1. **Logic & Boundaries:**
-   - Guaranteed division by zero (`x / 0` or unverified denominator).
-   - Definite `NoneType` attribute access or indexing when type annotations or upstream returns explicitly permit `None`.
-   - Off-by-one indices or slice ranges.
-2. **Concurrency & Async Safety:**
-   - Missing `await` on coroutines.
-   - Shared mutable state mutated without synchronization across async tasks.
-   - Unbounded memory accumulation or unclosed client sessions.
+   - Unbounded/non-advancing loops (`while` or manual index iteration without unconditional progress).
+   - Guaranteed division by zero, off-by-one slice/index bugs, `None` dereferences, or unhandled async/I/O failures.
+2. **Concurrency & Shared State:**
+   - Removed locks around shared mutable state or compound operations (`check-then-set`, `read-modify-write`) relying on the CPython GIL.
+   - Missing `await` on coroutines or unbounded cache/resource growth.
 3. **Security & Secrets:**
-   - Hardcoded API keys, JWT secrets, or GCP service account credentials.
-   - Unsanitized inputs interpolated into raw shell commands or queries.
-4. **Contract Integrity:**
-   - Breaking signature changes that leave call sites in the PR broken.
+   - Hardcoded secrets, unredacted model payload/token logging (including behind debug flags), or relaxed secret sanitization patterns.
+   - Secret/signature comparisons using `==`/`!=` instead of `hmac.compare_digest` or `.strip()` without non-empty expected secret guards.
+4. **Contract Integrity & Layering:**
+   - Architectural boundary inversions (`analysis`, `models`, `state` importing `tools`, `processor`, or `execution`).
+   - Breaking signature/return-shape changes without updated callers.
+5. **Test Coverage & Regressions:**
+   - Tautological/self-mocking tests or missing boundary/failure-path test coverage matching modified logic (reported in `minor_suggestions` at `>= 5` confidence when non-blocking, or `critical_issues` if blocking/tautological).
 
 ---
 
-## 2. Never Report These (Already Enforced or Out of Scope)
+## 2. Verification Scope & Never-Report Rules
 
-Do not report defects already caught by deterministic CI or out of scope:
-1. **Formatting & Imports:** Enforced deterministically by the pre-commit hook. Do not flag whitespace, indentation, quote styles, or import sorting.
-2. **Static Typing Details:** Enforced deterministically by MyPy.
-3. **Absent Names in Partial Diff:** In git diff hunks, definitions and imports exist outside the visible lines. Never claim an import or variable is missing unless reviewing an entire new file.
-4. **Speculative Cross-File Concurrency:** Do not speculate on hypothetical interactions that cannot be proven from the visible diff.
+* **Mandatory Whole-File & Cross-File Verification:** Inspect modified source files with `read_file` AND verify external callers/imports/tests via `search_files` or 1-hop `read_file` before concluding. Never cite unverified symbols or invent missing imports from a partial diff hunk without checking the full file.
+* **Out of Scope (Handled by CI/Hooks):** Formatting, whitespace, quote style, import sorting, and routine style bikeshedding.
+* **Late-Round Blocker Narrowing (`round > 2`):** On sync iterations past round 2, omit non-blocking `minor_suggestions` (`[]`) and focus strictly on prior resolutions and critical blockers.
