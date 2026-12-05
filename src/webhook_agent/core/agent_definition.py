@@ -122,8 +122,8 @@ def count_tokens_exact(contents: str | list[Any], model_name: str | None = None)
 def _build_app_plugins() -> list[Any]:
     """Create a fresh set of ADK plugins so each App owns independent mutable state."""
     return [
-        IterationBudgetPlugin(max_turns=10, max_tool_calls=25),
-        GuardrailsPlugin(failure_threshold=3, no_progress_window=4),
+        IterationBudgetPlugin(max_turns=20, max_tool_calls=25),
+        GuardrailsPlugin(failure_threshold=6, no_progress_window=4),
         WebhookHistoryPruningPlugin(max_events=24, compact_threshold_chars=200_000),
         ToolOutputPruningPlugin(
             protect_recent_turns=10,
