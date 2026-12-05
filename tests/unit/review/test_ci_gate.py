@@ -130,6 +130,64 @@ def test_evaluate_ci_no_workflows_enabled_returns_pass() -> None:
     assert evaluate_ci(gh, REPO, SHA) is CIState.PASS
 
 
+def test_evaluate_ci_ignores_dynamic_dependabot_copilot_and_disabled_workflows() -> None:
+    """Repos with only dynamic/* (Dependabot, Dependency Graph, Copilot) or disabled workflows must PASS."""
+    gh = MagicMock()
+    repo = gh.get_repo.return_value
+    commit = repo.get_commit.return_value
+    commit.get_check_runs.return_value = []
+    commit.get_combined_status.return_value = SimpleNamespace(total_count=0, state="pending")
+    repo.get_workflows.return_value = [
+        SimpleNamespace(
+            path="dynamic/dependabot/dependabot-updates",
+            state="active",
+        ),
+        SimpleNamespace(
+            path="dynamic/dependabot/update-graph",
+            state="active",
+        ),
+        SimpleNamespace(
+            path="dynamic/copilot-swe-agent/copilot",
+            state="active",
+        ),
+        SimpleNamespace(
+            path=".github/workflows/ci.yml",
+            state="disabled_manually",
+        ),
+    ]
+    assert evaluate_ci(gh, REPO, SHA) is CIState.PASS
+
+
+def test_evaluate_ci_distinguishes_push_only_vs_pr_workflows() -> None:
+    """Push-only workflows (.github/workflows/deploy.yml) PASS; PR-triggered CI waits in PENDING."""
+    gh = MagicMock()
+    repo = gh.get_repo.return_value
+    commit = repo.get_commit.return_value
+    commit.get_check_runs.return_value = []
+    commit.get_combined_status.return_value = SimpleNamespace(total_count=0, state="pending")
+
+    repo.get_workflows.return_value = [
+        SimpleNamespace(path=".github/workflows/deploy.yml", state="active"),
+    ]
+    repo.get_contents.return_value = SimpleNamespace(
+        decoded_content=b"name: Deploy\n# ignores pull_request mentions in comments\non:\n  push:\n    branches: [main] # pull_request\n"
+    )
+    assert evaluate_ci(gh, REPO, SHA) is CIState.PASS
+
+    repo.get_contents.side_effect = RuntimeError("transient read error")
+    assert evaluate_ci(gh, REPO, SHA) is CIState.PENDING
+    repo.get_contents.side_effect = None
+
+    repo.get_workflows.return_value = [
+        SimpleNamespace(path="dynamic/dependabot/dependabot-updates", state="active"),
+        SimpleNamespace(path=".github/workflows/ci.yml", state="active"),
+    ]
+    repo.get_contents.return_value = SimpleNamespace(
+        decoded_content=b"name: CI\non:\n  pull_request:\n    branches: [main]\n"
+    )
+    assert evaluate_ci(gh, REPO, SHA) is CIState.PENDING
+
+
 def test_gate_is_on_by_default_and_can_be_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("REVIEW_WAIT_FOR_CI", raising=False)
     assert is_ci_gate_enabled() is True
