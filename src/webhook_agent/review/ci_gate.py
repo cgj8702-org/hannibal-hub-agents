@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from enum import StrEnum
 from typing import Any
 
@@ -43,6 +44,74 @@ FAILING_CONCLUSIONS = frozenset(
 )
 # Legacy commit status states that block a review.
 FAILING_STATUS_STATES = frozenset({"failure", "error"})
+
+_PR_TRIGGER_RE = re.compile(r"\b(?:pull_request|pull_request_target|merge_group)\b")
+
+
+def _is_pr_workflow_candidate(wf: Any) -> bool:
+    """Return True if a GitHub Workflow object represents an active repo-defined CI workflow."""
+    state = (getattr(wf, "state", "") or "active").strip().lower()
+    if state != "active":
+        return False
+    path = (getattr(wf, "path", "") or "").strip()
+    if not path:
+        return True
+    if path.startswith("dynamic/"):
+        # Dependabot, Copilot, and Pages workflows under dynamic/ never report PR checks.
+        return path.startswith("dynamic/github-code-scanning/")
+    return path.startswith(".github/workflows/")
+
+
+def _workflow_triggers_on_pr(repo: Any, wf_path: str, head_sha: str) -> bool | None:
+    """Return True if workflow YAML triggers on PRs, False if push/cron-only, None if unreadable."""
+    if not wf_path.startswith(".github/workflows/"):
+        return True
+    for ref in (head_sha, None):
+        try:
+            content = repo.get_contents(wf_path, ref=ref) if ref else repo.get_contents(wf_path)
+            raw_bytes = getattr(content, "decoded_content", None)
+            if not isinstance(raw_bytes, (bytes, bytearray)):
+                return None
+            text = raw_bytes.decode("utf-8", errors="replace")
+            active_lines = "\n".join(ln.split("#", 1)[0] for ln in text.splitlines())
+            return bool(_PR_TRIGGER_RE.search(active_lines))
+        except Exception as exc:
+            logger.debug(
+                "Could not inspect workflow %s at ref=%s: %s",
+                wf_path,
+                ref or "default",
+                exc,
+            )
+            continue
+    return None
+
+
+def _repo_has_active_pr_ci_workflows(repo: Any, head_sha: str) -> bool:
+    """Return True when the repo has active workflows that run on PR commits."""
+    try:
+        workflows = repo.get_workflows()
+    except Exception:
+        # Repo has no GitHub Actions enabled (e.g. 404 from the API).
+        # Treat as "no CI to wait for" so the PR is not frozen in PENDING.
+        return False
+
+    try:
+        workflow_list = list(workflows)
+    except TypeError:
+        # Lightweight test doubles sometimes expose only SimpleNamespace(totalCount=N).
+        return int(getattr(workflows, "totalCount", 0) or 0) > 0
+
+    candidates = [wf for wf in workflow_list if _is_pr_workflow_candidate(wf)]
+    if not candidates:
+        return False
+
+    for wf in candidates[:10]:
+        wf_path = (getattr(wf, "path", "") or "").strip()
+        if not wf_path.startswith(".github/workflows/"):
+            return True
+        if _workflow_triggers_on_pr(repo, wf_path, head_sha) is not False:
+            return True
+    return False
 
 
 class CIState(StrEnum):
@@ -96,15 +165,9 @@ def evaluate_ci(gh: Any, repo_name: str, head_sha: str) -> CIState:
             return CIState.PENDING
 
         if signals == 0:
-            # Nothing reported yet. If the repo has CI workflows, runs are still being
-            # created for this commit; otherwise there is no CI to wait for.
-            try:
-                workflow_count = repo.get_workflows().totalCount
-            except Exception:
-                # Repo has no GitHub Actions enabled (e.g. 404 from the API).
-                # Treat as "no CI to wait for" so the PR is not frozen in PENDING.
-                workflow_count = 0
-            if workflow_count > 0:
+            # Nothing reported yet. Wait only if the repo has active PR-triggered
+            # workflows (ignoring GitHub-managed dynamic/dependabot or push-only workflows).
+            if _repo_has_active_pr_ci_workflows(repo, head_sha):
                 return CIState.PENDING
         return CIState.PASS
     except Exception as exc:
