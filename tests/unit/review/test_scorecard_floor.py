@@ -337,8 +337,9 @@ def test_enforce_verdict_citation_grounding_shadow_mode_logs_telemetry(
         _, verdict, _ = _enforce_verdict(json_body, "APPROVE", state=state)
 
     # In shadow mode (STRICT_REVIEW_GROUNDING=0), Strict Grounding Gate does not fire,
-    # while non-empty minor_suggestions still enforce COMMENT instead of APPROVE.
-    assert verdict == "COMMENT"
+    # minor_suggestions no longer enforce COMMENT (they are advisory only).
+    # APPROVE is returned when no unverified_claims or WARN/UNKNOWN/ERROR scorecard.
+    assert verdict == "APPROVE"
     assert "Strict Grounding Gate" not in caplog.text
     # Telemetry log MUST still be emitted
     assert "🔎 [Grounding Telemetry]" in caplog.text
@@ -435,8 +436,9 @@ def test_enforce_verdict_citation_grounding_clean_citations(
     with caplog.at_level(logging.INFO):
         _, verdict, _ = _enforce_verdict(json_body, "APPROVE", state=state)
 
-    # Valid minor_suggestions trigger advisory COMMENT cleanly with zero grounding warnings
-    assert verdict == "COMMENT"
+        # Valid minor_suggestions no longer enforce COMMENT (they are advisory only),
+        # APPROVE is returned when no unverified_claims or WARN/UNKNOWN/ERROR scorecard.
+        assert verdict == "APPROVE"
     assert "🔎 [Grounding Telemetry]" not in caplog.text
 
 

@@ -109,7 +109,7 @@ Match the event schema: **`CodeReviewResponse`** via `submit_initial_review` on 
 #### 3a. `CodeReviewResponse` (Initial Reviews)
 Complete steps 1-8 BEFORE selecting `verdict` or writing `executive_summary`:
 1. **file_audit_notes**: Per-file walkthrough covering EVERY modified file—file path, edge/failure paths checked, and related callers/tests inspected via `read_file`/`search_files`.
-2. **critical_issues**: Blocking defects (typically `>= 8` confidence, breaking bugs, security failures, lock removal, non-advancing loops, tautological tests, or boundary inversions) anchored to exact `path:line` evidence. Return `[]` if none exist.
+2. **critical_issues**: Blocking defects (typically `>= 8` confidence, breaking bugs, security failures, lock removal, non-advancing loops, tautological tests, or boundary inversions) anchored to exact `path:line` evidence. Return `[]` if none exist. **Citations must use exact `path:line` references with backticked diff quotes (e.g., `src/file.py:42`). Do NOT include `...` (ellipsis) inside backticks — this causes review validation failures. Do NOT flatten multi-line code calls into single-line examples inside backticks.**
 3. **minor_suggestions**: Non-blocking verified defects (`>= 5` confidence)—minor bugs, missing defensive checks/error handling, dead/unused code, misleading comments, or shallow/happy-path-only tests. **Severity Is NOT the Filter**: never discard verified defects in the 5-7 confidence range just because they are non-blocking. Return `[]` if none exist.
 4. **risks_and_edge_cases**: REQUIRED (`>= 1` entry): operational assumptions, runtime boundaries, doc/deployment caveats, or failure modes verified during audit (does NOT block `APPROVE`).
 5. **scorecard**: Mandatory 5-row evaluation matrix using exact dimension names: `Logic & Boundaries`, `Concurrency & State`, `Security & Secrets`, `Contract Integrity`, `Test Coverage & Regressions`.
@@ -536,7 +536,7 @@ def build_transient_turn_content(event_data: dict[str, Any]) -> str:
             "  6. `semantic_invariants`: REQUIRED (1-2 system/contract guarantees grounded in real repo entities; `<= min(2, len(verified_invariants))` on code PRs).\n"
             "  7. `unverified_claims` & `context_gaps`: Record any unverified code logic in `unverified_claims` (triggers `COMMENT`), and ALWAYS record `>= 1` scope boundary in `context_gaps` when `unverified_claims` is `[]` (non-blocking).\n"
             "  8. `verdict` & `executive_summary`/`summary`: Decide strictly from Steps 1-7.\n"
-            f"After tool inspection completes, submit your formal review via {submit_hint} (`submit_initial_review` / `submit_sync_review`)."
+            f"After tool inspection completes, submit your formal review via {submit_hint} (`submit_initial_review` / `submit_sync_review`). Keep citations exact `path:line` with backticked diff quotes; avoid `...` inside backticks."
         )
 
     parts.append(f"\nCurrent UTC Time: {now_utc}")

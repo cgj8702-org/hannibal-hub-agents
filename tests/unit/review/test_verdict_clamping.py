@@ -251,17 +251,35 @@ def test_sync_verdict_unverified_claims_demotes_unspecified_verdict_to_comment()
 
 
 def test_explicit_approve_strictly_clamped_to_comment_on_warnings_minor_or_unverified() -> None:
-    """Explicit LLM APPROVE cannot override minor_suggestions, unverified_claims, or WARN/UNKNOWN/ERROR."""
+    """Explicit LLM APPROVE cannot override unverified_claims, WARN/UNKNOWN/ERROR in scorecard."""
     minor = [IssueItem(path="src/a.py", line=5, description="Missing empty-input guard")]
 
-    # 1. CodeReviewResponse minor_suggestions blocks explicit APPROVE
+    # 1. CodeReviewResponse with minor_suggestions: APPROVE is returned (minor_suggestions no longer blocks APPROVE)
     cr_minor = CodeReviewResponse(
         executive_summary="Looks fine.",
         verdict="APPROVE",
         scorecard=[ScorecardItem(dimension="Logic & Boundaries", status="PASS", notes="Clean")],
         minor_suggestions=minor,
     )
-    assert calculate_strict_verdict(cr_minor) == "COMMENT"
+    # minor_suggestions no longer blocks APPROVE; only unverified_claims and scorecard WARN/UNKNOWN/ERROR do
+    assert calculate_strict_verdict(cr_minor) == "APPROVE"
+
+    # 2. Unverified claims still block APPROVE
+    cr_unverified = CodeReviewResponse(
+        executive_summary="Looks fine.",
+        verdict="APPROVE",
+        scorecard=[ScorecardItem(dimension="Logic & Boundaries", status="PASS", notes="Clean")],
+        unverified_claims=["some unverified claim"],
+    )
+    assert calculate_strict_verdict(cr_unverified) == "COMMENT"
+
+    # 3. Scorecard WARN blocks APPROVE
+    cr_warn = CodeReviewResponse(
+        executive_summary="Looks fine.",
+        verdict="APPROVE",
+        scorecard=[ScorecardItem(dimension="Logic & Boundaries", status="WARN", notes="Clean")],
+    )
+    assert calculate_strict_verdict(cr_warn) == "COMMENT"
 
     # 2. CodeReviewResponse WARN/UNKNOWN/ERROR blocks explicit APPROVE
     for status in ("WARN", "UNKNOWN", "ERROR"):

@@ -178,8 +178,9 @@ def test_enforce_verdict_with_loose_schema_drift_json():
       "context_gaps": []
     }"""
     rendered_md, verdict, _inline_comments = _enforce_verdict(loose_json, "APPROVE")
-    assert verdict == "COMMENT"
-    assert "## 🛡️ Code Review: `COMMENT`" in rendered_md
+    # minor_suggestions no longer blocks APPROVE; APPROVE is returned when no unverified_claims or WARN/UNKNOWN/ERROR scorecard.
+    assert verdict == "APPROVE"
+    assert "## 🛡️ Code Review: `APPROVE`" in rendered_md
     assert "Circular import risk" in rendered_md
     assert "Consider adding a unit test" in rendered_md
 
