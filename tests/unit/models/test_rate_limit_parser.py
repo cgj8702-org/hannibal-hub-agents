@@ -8,6 +8,8 @@ import pytest
 
 from dev.model_sync import is_eligible_registry_model
 from dev.rate_limit_parser import (
+    MODEL_MAPPING,
+    _parse_pdf_timestamp,
     extract_rate_limit_records,
     extract_tier_entry,
     parse_scaled_value,
@@ -188,3 +190,34 @@ def test_is_eligible_registry_model_filtering() -> None:
     assert is_eligible_registry_model(valid_model) is True
     assert is_eligible_registry_model(embedding_model) is False
     assert is_eligible_registry_model(excluded_keyword_model) is False
+
+
+def test_gemini4_mapping_and_chronological_pdf_ordering(tmp_path: Path) -> None:
+    """Verify Gemini 4 models map cleanly and newer PDF header timestamps sort after older ones."""
+    assert MODEL_MAPPING["gemini 4 neon"] == "models/gemini-4-neon"
+    assert MODEL_MAPPING["gemini 4 hydrogen"] == "models/gemini-4-hydrogen"
+    assert MODEL_MAPPING["gemini 4 carbon"] == "models/gemini-4-carbon"
+
+    raw_dec4 = """
+    12/4/26, 8:17 PM Rate Limit | Google AI Studio
+    Gemini 4 Neon Text-out models 0 / 1K 0 / 2M 0 / Unlimited 
+    Gemini 4 Hydrogen Text-out models 0 / 1K 0 / 2M 0 / 10K 
+    Gemini 4 Carbon Text-out models 0 / 1K 0 / 2M 0 / Unlimited 
+    """
+    records = extract_rate_limit_records(raw_dec4)
+    assert records["Gemini 4 Neon"] == {
+        "Category": "Text-out models",
+        "RPM": "1K",
+        "TPM": "2M",
+        "RPD": "Unlimited",
+    }
+    assert records["Gemini 4 Hydrogen"]["RPD"] == "10K"
+    assert records["Gemini 4 Carbon"]["RPD"] == "Unlimited"
+
+    old_pdf = tmp_path / "free_webhook.pdf"
+    new_pdf = tmp_path / "dec_4_free_webhook.pdf"
+    old_pdf.write_bytes(b"%PDF-1.4")
+    new_pdf.write_bytes(b"%PDF-1.4")
+    old_key = _parse_pdf_timestamp("10/26/26, 5:43 PM Rate Limit | Google AI Studio", old_pdf)
+    new_key = _parse_pdf_timestamp("12/4/26, 8:16 PM Rate Limit | Google AI Studio", new_pdf)
+    assert new_key > old_key
