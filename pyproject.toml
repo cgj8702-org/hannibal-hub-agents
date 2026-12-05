@@ -25,15 +25,15 @@ dependencies = [
     "detect-secrets>=1.5.0",
     "bandit>=1.8.0",
     "diff-cover>=10.6.0",
+    "anyio>=4.0.0",
+    "pytest>=9.1.1",
 ]
 
 [dependency-groups]
 dev = [
-    "anyio>=4.0.0",
     "mypy>=2.1.0",
     "pdfplumber>=0.11.0",
     "pypdf>=5.0.0",
-    "pytest>=9.1.1",
     "ruff>=0.15.20",
 ]
 

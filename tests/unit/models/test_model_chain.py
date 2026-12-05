@@ -363,3 +363,51 @@ def test_get_model_chain_heavy_payload_paid_tpm_priority(
     assert "gemini-3.5-flash" not in chain[:3]
     # gemini-3.6-flash is in the paid-tier heavy-payload chain
     assert "gemini-3.6-flash" in chain
+
+
+def test_free_tier_code_reviews_route_to_flash_reasoning_and_docs_stay_lite(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Free tier routes formal code PRs to gemini-3.7-flash and keeps docs PRs on flash-lite."""
+    from webhook_agent.models.model_chain import get_review_model_chain
+
+    monkeypatch.setenv("WEBHOOK_TIER", "free")
+    monkeypatch.setenv("ENABLE_DYNAMIC_MODEL_ROUTING", "1")
+    monkeypatch.delenv("PRIMARY_MODEL", raising=False)
+    monkeypatch.delenv("GEMMA_MODEL", raising=False)
+
+    code_pr = {
+        "canonical": "pull_request.opened",
+        "raw_payload": {"changed_files": ["src/webhook_agent/core/callbacks.py"]},
+    }
+    assert _select_model_for_event(code_pr) == "gemini-3.7-flash"
+
+    docs_pr = {
+        "canonical": "pull_request.opened",
+        "raw_payload": {"changed_files": ["README.md", "docs/review_rules.md"]},
+    }
+    assert _select_model_for_event(docs_pr) == "gemini-3.5-flash-lite"
+
+    slash_review = {
+        "canonical": "issue_comment.created",
+        "raw_payload": {
+            "changed_files": ["src/app.py"],
+            "comment": {"body": "/review this change"},
+        },
+    }
+    assert _select_model_for_event(slash_review) == "gemini-3.7-flash"
+
+    review_chain = get_review_model_chain(estimated_tokens=50000)
+    assert review_chain[:5] == [
+        "gemini-3.7-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+    ]
+
+    with patch(
+        "webhook_agent.models.model_chain._DEPLETED_MODEL_REGISTRY.is_depleted",
+        side_effect=lambda m, **kwargs: m == "gemini-3.7-flash",
+    ):
+        assert _select_model_for_event(code_pr) == "gemini-3.6-flash"

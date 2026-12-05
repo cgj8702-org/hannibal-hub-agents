@@ -49,17 +49,26 @@ def _build_pruned_response(resp: Any) -> dict[str, Any]:
 class WebhookHistoryPruningPlugin(BasePlugin):
     """Retains only the latest N events in active model context for multi-turn sessions."""
 
-    def __init__(self, max_events: int = 12, name: str = "history_pruning") -> None:
+    def __init__(
+        self,
+        max_events: int = 12,
+        compact_threshold_chars: int = 200_000,
+        name: str = "history_pruning",
+    ) -> None:
         super().__init__(name=name)
         self.max_events = max_events
+        self.compact_threshold_chars = compact_threshold_chars
 
     async def before_model_callback(
         self, *, callback_context: CallbackContext, llm_request: Any
     ) -> Any:
         if hasattr(llm_request, "contents") and isinstance(llm_request.contents, list):
-            # Compact bulky Turn 0 context on multi-turn retries/followups to prevent TPM blowup
+            # Only compact bulky Turn 0 AST/diff dumps when Turn 0 exceeds threshold
             if len(llm_request.contents) > 1:
-                self._compact_initial_turn(llm_request.contents[0])
+                self._compact_initial_turn(
+                    llm_request.contents[0],
+                    min_chars=self.compact_threshold_chars,
+                )
 
             if len(llm_request.contents) > self.max_events:
                 old_count = len(llm_request.contents)
@@ -93,8 +102,8 @@ class WebhookHistoryPruningPlugin(BasePlugin):
         return None
 
     @staticmethod
-    def _compact_initial_turn(turn_content: Any) -> None:
-        """Strip bulky diffs and AST dumps from Turn 0 once subsequent turns begin."""
+    def _compact_initial_turn(turn_content: Any, *, min_chars: int = 200_000) -> None:
+        """Strip bulky diffs and AST dumps from Turn 0 only under heavy prompt-size pressure."""
         parts = getattr(turn_content, "parts", None)
         if isinstance(turn_content, dict):
             parts = turn_content.get("parts")
@@ -109,7 +118,7 @@ class WebhookHistoryPruningPlugin(BasePlugin):
                 text = part.get("text")
                 is_dict_part = True
 
-            if not text or len(text) < 4000:
+            if not text or len(text) < min_chars:
                 continue
 
             distilled = text
@@ -117,7 +126,6 @@ class WebhookHistoryPruningPlugin(BasePlugin):
                 "### 📂 Unified Diff / Changed Files",
                 "### 🔍 Surgical AST Enclosing Scopes",
                 "### 📊 Deterministic Pre-Audit Dossier",
-                "### 📋 Pre-Fetched Prior Review Findings to Verify",
             ):
                 if section_marker in distilled:
                     head, rest = distilled.split(section_marker, 1)
@@ -146,15 +154,17 @@ class ToolOutputPruningPlugin(BasePlugin):
 
     def __init__(
         self,
-        protect_recent_turns: int = 3,
+        protect_recent_turns: int = 10,
         min_part_tokens: int = 500,
         min_reclaim_tokens: int = 2000,
+        min_total_context_tokens: int = 0,
         name: str = "tool_output_pruning",
     ) -> None:
         super().__init__(name=name)
         self.protect_recent_turns = protect_recent_turns
         self.min_part_tokens = min_part_tokens
         self.min_reclaim_tokens = min_reclaim_tokens
+        self.min_total_context_tokens = min_total_context_tokens
 
     async def before_model_callback(
         self, *, callback_context: CallbackContext, llm_request: Any
@@ -164,6 +174,13 @@ class ToolOutputPruningPlugin(BasePlugin):
         events = getattr(session, "events", None)
         if not events:
             return None
+
+        if self.min_total_context_tokens > 0:
+            contents = getattr(llm_request, "contents", None)
+            basis = contents if isinstance(contents, list) and contents else events
+            est_total_tokens = sum(len(str(item)) // 4 for item in basis)
+            if est_total_tokens < self.min_total_context_tokens:
+                return None
 
         # Reclaim stale tool outputs in session events
         candidates: list[tuple[Any, int, int]] = []

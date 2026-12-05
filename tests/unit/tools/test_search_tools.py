@@ -217,3 +217,48 @@ def test_search_files_clamps_limit():
                 assert res_normal["total"] == 3
 
     asyncio.run(_run())
+
+
+def test_run_pytest_executes_targeted_tests_and_enforces_sandbox_guards(monkeypatch):
+    """Verify run_pytest executes tests inside tests/ and blocks escapes, bad keywords, and non-test paths."""
+    from webhook_agent.tools.search_tools import run_pytest
+
+    async def _run():
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "src" / "pkg").mkdir(parents=True)
+            (root / "src" / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "src" / "pkg" / "math_ops.py").write_text(
+                "def add(a: int, b: int) -> int:\n    return a + b\n",
+                encoding="utf-8",
+            )
+            (root / "tests").mkdir()
+            (root / "tests" / "test_math_ops.py").write_text(
+                "from pkg.math_ops import add\n\n"
+                "def test_add() -> None:\n"
+                "    assert add(2, 3) == 5\n\n"
+                "def test_add_negative() -> None:\n"
+                "    assert add(-1, 1) == 0\n",
+                encoding="utf-8",
+            )
+            env = LocalEnvironment(root)
+
+            with use_environment(env):
+                res_ok = await run_pytest(["tests/test_math_ops.py"], keyword="test_add")
+                assert "PASSED" in res_ok
+                assert "2 passed" in res_ok
+
+                res_outside = await run_pytest(["src/pkg/math_ops.py"])
+                assert "Error: Access denied" in res_outside
+
+                res_flag = await run_pytest(["--version"])
+                assert "Error: Invalid test path" in res_flag
+
+                res_bad_kw = await run_pytest(["tests/test_math_ops.py"], keyword="foo; rm -rf /")
+                assert "Error: Invalid keyword filter" in res_bad_kw
+
+                monkeypatch.setenv("ENABLE_SANDBOX_PYTEST", "0")
+                res_disabled = await run_pytest(["tests/test_math_ops.py"])
+                assert "disabled" in res_disabled
+
+    asyncio.run(_run())

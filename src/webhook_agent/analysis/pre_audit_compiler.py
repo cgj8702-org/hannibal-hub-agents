@@ -93,9 +93,9 @@ def _collect_full_file_blocks(
 ) -> tuple[list[str], int]:
     """Collect bounded full-file markdown blocks for modified Python files."""
     is_paid = tier == "paid"
-    max_files = 10 if is_paid else 3
-    max_lines = 200 if is_paid else 120
-    max_total_bytes = None if is_paid else 12_000
+    max_files = 10 if is_paid else 5
+    max_lines = 400 if is_paid else 300
+    max_total_bytes = None if is_paid else 48_000
 
     candidates: list[tuple[int, str, str]] = []
     scan_paths = py_files[:10] if is_paid else py_files
@@ -130,11 +130,7 @@ def _collect_full_file_blocks(
 def _format_dimension_status(dim_label: str, status: str, notes: str, enforce_msg: str) -> str:
     """Format static pre-audit status without priming the reviewer to blindly copy PASS."""
     if status == "PASS":
-        return (
-            f"**Static Pre-Audit Note ({dim_label})**: 0 static hits detected — "
-            "active semantic and edge-case verification via `read_file`/`search_files` is still required.\n"
-            f"**Details**: {notes}"
-        )
+        return f"**{dim_label} (Static)**: 0 pattern hits ({notes}). Verify behavior & edge cases with tools."
     return f"**{dim_label} Evaluated Status**: `{status}`\n**Notes**: {notes}\n\n{enforce_msg}"
 
 

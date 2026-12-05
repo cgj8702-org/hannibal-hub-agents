@@ -74,7 +74,7 @@ from webhook_agent.tools.github_tools import (
     submit_initial_review,
     submit_sync_review,
 )
-from webhook_agent.tools.search_tools import search_files
+from webhook_agent.tools.search_tools import run_pytest, search_files
 from webhook_agent.webhook_types import ActionResult
 
 logger = logging.getLogger("webhook_agent.core.agent_definition")
@@ -124,8 +124,13 @@ def _build_app_plugins() -> list[Any]:
     return [
         IterationBudgetPlugin(max_turns=10, max_tool_calls=25),
         GuardrailsPlugin(failure_threshold=3, no_progress_window=4),
-        WebhookHistoryPruningPlugin(max_events=12),
-        ToolOutputPruningPlugin(),
+        WebhookHistoryPruningPlugin(max_events=24, compact_threshold_chars=200_000),
+        ToolOutputPruningPlugin(
+            protect_recent_turns=10,
+            min_part_tokens=1500,
+            min_reclaim_tokens=8000,
+            min_total_context_tokens=120_000,
+        ),
         PromptSanitizerPlugin(),
     ]
 
@@ -155,6 +160,7 @@ class WebhookAgent:
         self._current_model_name = self._model_chain[self._chain_index]
         self._attempted_model_names = {self._normalize_model_name(self._current_model_name)}
         self._fallback_triggered = False
+        self._is_review_run = False
 
         # Ensure API key is resolved and propagated to env vars before model init
         self._current_api_key: str = get_active_api_key()
@@ -188,6 +194,7 @@ class WebhookAgent:
                 read_file,
                 search_files,
                 list_dir,
+                run_pytest,
                 submit_initial_review,
                 submit_sync_review,
                 review,
@@ -277,10 +284,19 @@ class WebhookAgent:
         self._attempted_model_names.add(failed_model)
         _DEPLETED_MODEL_REGISTRY.mark_depleted(self._current_model_name, error=error)
 
-        if estimated_tokens is not None:
-            full_chain = get_model_chain(estimated_tokens=estimated_tokens)
-        else:
-            full_chain = get_model_chain()
+        for_review = bool(getattr(self, "_is_review_run", False))
+        try:
+            full_chain = (
+                get_model_chain(estimated_tokens=estimated_tokens, for_review=for_review)
+                if estimated_tokens is not None
+                else (get_model_chain(for_review=True) if for_review else get_model_chain())
+            )
+        except TypeError:
+            full_chain = (
+                get_model_chain(estimated_tokens=estimated_tokens)
+                if estimated_tokens is not None
+                else get_model_chain()
+            )
         available = [
             model
             for model in full_chain

@@ -301,6 +301,41 @@ class SearchFilesInput(ToolInputBase):
         return data
 
 
+class RunPytestInput(ToolInputBase):
+    """Input schema for run_pytest tool."""
+
+    test_paths: list[str] = Field(
+        ...,
+        min_length=1,
+        max_length=5,
+        description="1-5 relative test file or directory paths strictly under tests/.",
+    )
+    keyword: str | None = Field(
+        default=None,
+        max_length=120,
+        description="Optional pytest -k substring expression.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_aliases(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            if "test_paths" not in data:
+                for key in ("paths", "path", "test_path", "files", "file_path"):
+                    if data.get(key) is not None:
+                        val = data[key]
+                        data["test_paths"] = [str(val)] if isinstance(val, str) else val
+                        break
+            elif isinstance(data["test_paths"], str):
+                data["test_paths"] = [data["test_paths"]]
+            if "keyword" not in data:
+                for key in ("k", "filter"):
+                    if data.get(key) is not None:
+                        data["keyword"] = str(data[key])
+                        break
+        return data
+
+
 TOOL_INPUT_SCHEMAS: dict[str, type[ToolInputBase]] = {
     "read_file": ReadFileInput,
     "list_dir": ListDirInput,
@@ -310,6 +345,7 @@ TOOL_INPUT_SCHEMAS: dict[str, type[ToolInputBase]] = {
     "submit_sync_review": SubmitSyncReviewInput,
     "create_issue": CreateIssueInput,
     "search_files": SearchFilesInput,
+    "run_pytest": RunPytestInput,
 }
 
 
@@ -320,6 +356,7 @@ __all__ = [
     "ListDirInput",
     "ReadFileInput",
     "ReviewInput",
+    "RunPytestInput",
     "SearchFilesInput",
     "SubmitInitialReviewInput",
     "SubmitSyncReviewInput",

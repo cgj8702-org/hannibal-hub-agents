@@ -23,19 +23,20 @@ When rate limit errors (`429 RESOURCE_EXHAUSTED`), quota depletion, single-reque
 
 ### 🟢 Free Tier Chain (TPM & RPD Optimized)
 
-Default primary model: `gemini-3.5-flash-lite` (can be overridden via `PRIMARY_MODEL` / `GEMMA_MODEL` env vars).
+Default primary model for **formal code reviews**: `gemini-3.7-flash` (cascading through `gemini-3.6-flash` and `gemini-3.5-flash` before falling back to `-lite` models). Docs-only PRs, conversational pings, and routine lifecycle events default to `gemini-3.5-flash-lite` / `gemini-3.1-flash-lite` (can be overridden via `PRIMARY_MODEL` / `GEMMA_MODEL` / `LIGHTWEIGHT_MODEL`).
 
 All Gemini models below provide **250,000 TPM**, allowing full multi-file PR reviews and AST dossiers without token truncation. Gemma models provide massive daily request budgets (14,400 RPD) but are strictly token-gated to payloads ≤ 10,000 tokens due to their 16k TPM ceiling.
 
-| Step | Model | Free Tier RPM | Free Tier TPM | Free Tier RPD | Role |
+| Review Priority | Model | Free Tier RPM | Free Tier TPM | Free Tier RPD | Role |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| **0** | `gemini-3.1-flash-lite` | 15 | 250,000 | 500 | Default primary model |
-| **1** | `gemini-3.5-flash-lite` | 15 | 250,000 | 500 | Secondary fallback |
-| **2** | `gemini-3.5-flash` | 5 | 250,000 | 20 | Tertiary fallback |
-| **3** | `gemini-3.6-flash` | 5 | 250,000 | 20 | Quaternary fallback |
-| **4** | `gemini-3.7-flash` | 5 | 250,000 | 20 | Quinary fallback |
-| **8** | `gemma-4-31b-it` | 30 | ⚠️ 16,000 | 14,400 | Token-gated fallback (payloads ≤ 10k tokens) |
-| **9** | `gemma-4-26b-a4b-it` | 30 | ⚠️ 16,000 | 14,400 | Token-gated backup (payloads ≤ 10k tokens) |
+| **Review #1** | `gemini-3.7-flash` | 5 | 250,000 | 20 | Primary formal code auditor |
+| **Review #2** | `gemini-3.6-flash` | 5 | 250,000 | 20 | Secondary Flash audit fallback |
+| **Review #3** | `gemini-3.5-flash` | 5 | 250,000 | 20 | Tertiary Flash audit fallback |
+| **Fallback / Triage #1** | `gemini-3.5-flash-lite` | 15 | 250,000 | 500 | Docs/lifecycle primary & RPD fallback |
+| **Fallback / Triage #2** | `gemini-3.1-flash-lite` | 15 | 250,000 | 500 | Secondary high-RPD fallback |
+| **Deep (`/deep`)** | `gemini-3.8-flash` | 5 | 250,000 | 20 | Explicit deep reasoning escalation |
+| **Token-Gated** | `gemma-4-31b-it` | 30 | ⚠️ 16,000 | 14,400 | Fallback (payloads ≤ 10k tokens) |
+| **Token-Gated** | `gemma-4-26b-a4b-it` | 30 | ⚠️ 16,000 | 14,400 | Backup (payloads ≤ 10k tokens) |
 
 ### 💳 Paid Tier Chain (3.x High-Bandwidth & 4M TPM Token Expansion)
 

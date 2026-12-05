@@ -115,13 +115,16 @@ def test_system_instruction_clause_group_2_pruned() -> None:
 
 
 def test_system_instruction_contains_adaptive_investigation_directive() -> None:
-    """SYSTEM_INSTRUCTION must mandate multi-turn repository exploration and forbid single-turn shortcuts."""
+    """SYSTEM_INSTRUCTION must mandate multi-turn hunk exploration and forbid single-turn shortcuts."""
     assert "Investigation & Tools (Adaptive Exploration)" in SYSTEM_INSTRUCTION
-    assert "Mandatory Multi-Turn Whole-File Verification" in SYSTEM_INSTRUCTION
+    assert "Mandatory Multi-Turn Full-Hunk Verification" in SYSTEM_INSTRUCTION
+    assert "Hypothesis-Driven Verification" in SYSTEM_INSTRUCTION
+    assert "Hunter-Critic Threshold" not in SYSTEM_INSTRUCTION
     assert "SINGLE-TURN" not in SYSTEM_INSTRUCTION
     assert "Fast-Path Single-Turn" not in SYSTEM_INSTRUCTION
     assert "search_files" in SYSTEM_INSTRUCTION
     assert "read_file" in SYSTEM_INSTRUCTION
+    assert "run_pytest" in SYSTEM_INSTRUCTION
 
 
 def test_build_user_message_pull_request_opened() -> None:

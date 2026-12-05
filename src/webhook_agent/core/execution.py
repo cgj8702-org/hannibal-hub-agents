@@ -880,6 +880,7 @@ def execute_agent_event(
 
     # Dynamic model routing & tier/key sync
     selected_model = _select_model_for_event(event_data)
+    agent._is_review_run = policy.mode == Mode.FORMAL_AUDIT
     current_tier = getattr(agent, "_current_tier", None)
     active_tier = event_data.get("tier") or _resolve_tier()
     tier_changed = current_tier != active_tier
@@ -958,6 +959,14 @@ def execute_agent_event(
     # If is_pr_context and head_sha, we'll build inside the workspace context below
 
     # Initialize deterministic_state with populated event_data values
+    from webhook_agent.tools.diff_tools import walk_right_side
+
+    active_diff_text = str(raw.get("incremental_diff") or raw.get("pr_diff") or "")
+    changed_lines_map: dict[str, list[int]] = {}
+    if active_diff_text:
+        anchors, _ = walk_right_side(active_diff_text)
+        changed_lines_map = {path: sorted(lines) for path, lines in anchors.items() if lines}
+
     deterministic_state = {
         "is_code_audit": is_code_audit,
         "model_name": agent._current_model_name,
@@ -967,6 +976,7 @@ def execute_agent_event(
         "issue_number": pr_number,
         "active_tier": active_tier,
         "deterministic_changed_files": changed_files_list,
+        "deterministic_changed_lines": changed_lines_map,
         "deterministic_precompiled_ast": bool(event_data.get("deterministic_precompiled_ast")),
         "formal_review_eligible": policy.mode == Mode.FORMAL_AUDIT,
         "agent_mode": policy.mode,
