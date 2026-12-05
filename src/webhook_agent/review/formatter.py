@@ -343,9 +343,6 @@ def calculate_strict_verdict(review: CodeReviewResponse, *, emit_log: bool = Tru
     if getattr(review, "verdict", None) == "REQUEST_CHANGES":
         return "REQUEST_CHANGES"
 
-    if len(getattr(review, "minor_suggestions", []) or []) > 0:
-        return "COMMENT"
-
     if has_unverified_or_warning or bool(getattr(review, "unverified_claims", None)):
         return "COMMENT"
 
