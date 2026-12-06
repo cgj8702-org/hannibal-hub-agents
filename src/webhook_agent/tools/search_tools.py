@@ -323,7 +323,11 @@ async def run_pytest(
     result = await target_env.execute(
         " ".join(cmd_parts),
         timeout=_PYTEST_TIMEOUT_SECONDS,
-        env_vars={"PYTHONPATH": pythonpath, "PYTHONDONTWRITEBYTECODE": "1"},
+        env_vars={
+            "PYTHONPATH": pythonpath,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "WEBHOOK_TIER": "free",
+        },
     )
 
     combined = "\n".join(

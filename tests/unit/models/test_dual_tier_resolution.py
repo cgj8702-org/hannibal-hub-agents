@@ -28,6 +28,25 @@ def test_resolve_webhook_api_key_fast_fail_missing_paid_key(monkeypatch) -> None
         resolve_webhook_api_key()
 
 
+def test_resolve_webhook_api_key_paid_tier_uses_pytest_fallback_under_pytest(monkeypatch) -> None:
+    monkeypatch.setenv("WEBHOOK_TIER", "paid")
+    monkeypatch.delenv("WEBHOOK_PAID_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("GOOGLE_API_KEY", "test_key_paid_fallback")
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "test_paid_fallback")
+
+    key, source, tier = resolve_webhook_api_key()
+    assert key == "test_key_paid_fallback"
+    assert source == "PYTEST_ENVIRONMENT"
+    assert tier == "paid"
+
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    key2, source2, tier2 = resolve_webhook_api_key()
+    assert key2 == "pytest_autokey"
+    assert source2 == "PYTEST_ENVIRONMENT"
+    assert tier2 == "paid"
+
+
 def test_get_allowed_models_filters_zero_quota(monkeypatch) -> None:
     monkeypatch.setenv("WEBHOOK_TIER", "free")
     models = get_allowed_models("free")

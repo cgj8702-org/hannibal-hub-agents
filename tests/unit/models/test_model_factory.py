@@ -364,3 +364,40 @@ def test_model_call_timeout_env_parsing(monkeypatch: pytest.MonkeyPatch) -> None
     assert _get_model_call_timeout_seconds() == 180.0
     monkeypatch.setenv("MODEL_CALL_TIMEOUT_SECONDS", "inf")
     assert _get_model_call_timeout_seconds() == 180.0
+
+
+@pytest.mark.anyio
+async def test_rate_limited_gemini_does_not_call_get_active_model_eagerly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When llm_request.model or self.model is set, get_active_model() must not be evaluated."""
+    from collections.abc import AsyncGenerator
+    from typing import Any
+    from unittest.mock import MagicMock
+
+    model = RateLimitedGemini(model="gemini-3.5-flash", client_kwargs={"api_key": "test_key"})
+
+    async def mock_super_gen(*_args: Any, **_kwargs: Any) -> AsyncGenerator[Any]:
+        yield MagicMock()
+
+    def _forbid_get_active_model(*_args: Any, **_kwargs: Any) -> str:
+        raise AssertionError("get_active_model() should not be called when model is already set")
+
+    monkeypatch.setattr(Gemini, "generate_content_async", mock_super_gen)
+    monkeypatch.setattr(
+        "webhook_agent.models.model_chain.get_active_model",
+        _forbid_get_active_model,
+    )
+
+    llm_request = MagicMock()
+    llm_request.model = "gemini-3.5-flash"
+    llm_request.contents = ["hello"]
+    llm_request._rate_limit_checked = True
+
+    chunks = [chunk async for chunk in model.generate_content_async(llm_request)]
+    assert len(chunks) == 1
+
+    # Also verify fallback to self.model when llm_request.model is unset/None
+    llm_request.model = None
+    chunks2 = [chunk async for chunk in model.generate_content_async(llm_request)]
+    assert len(chunks2) == 1

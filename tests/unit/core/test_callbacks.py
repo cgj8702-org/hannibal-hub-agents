@@ -502,15 +502,19 @@ def test_format_tool_args_for_logging() -> None:
     args = {
         "file_path": "src/webhook_agent/worker.py",
         "pattern": "def main",
+        "keyword": "test_circuit_breaker",
         "github_token": "ghp_secret12345",
         "api_key": "AIzaSySecret",
+        "apiKey": "AIzaSyCamel",
         "huge_content": "X" * 300,
     }
     formatted = _format_tool_args_for_logging(args, max_val_len=50)
     assert formatted["file_path"] == "src/webhook_agent/worker.py"
     assert formatted["pattern"] == "def main"
+    assert formatted["keyword"] == "test_circuit_breaker"
     assert formatted["github_token"] == "[REDACTED]"
     assert formatted["api_key"] == "[REDACTED]"
+    assert formatted["apiKey"] == "[REDACTED]"
     assert formatted["huge_content"].startswith("'")
     assert "[truncated" in formatted["huge_content"]
 

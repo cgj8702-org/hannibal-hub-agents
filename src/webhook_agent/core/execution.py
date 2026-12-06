@@ -620,37 +620,46 @@ def _post_conversational_reply(
         )
 
 
+_REVIEW_SUBMISSION_TOOLS = frozenset({"review", "submit_initial_review", "submit_sync_review"})
+_WRITEBACK_SKIP_PREFIXES = ("Skipped:", "Error:", "Deferred:")
+
+
+def _is_submitted_review_result(result: ActionResult) -> bool:
+    """Return True when a review submission ActionResult actually wrote to GitHub."""
+    if getattr(result, "tool", "") not in _REVIEW_SUBMISSION_TOOLS or not getattr(
+        result, "success", False
+    ):
+        return False
+    detail = str(getattr(result, "detail", "") or "")
+    if detail.startswith(_WRITEBACK_SKIP_PREFIXES):
+        return False
+    act = getattr(result, "action_result", None)
+    act_text = (
+        act.get("result", "") if isinstance(act, dict) else (act if isinstance(act, str) else "")
+    )
+    return not (isinstance(act_text, str) and act_text.startswith(_WRITEBACK_SKIP_PREFIXES))
+
+
 def _has_meaningful_writeback(results: list[ActionResult] | None) -> bool:
     """Return True if at least one public writeback action succeeded on GitHub."""
     if not results:
         return False
     writeback_tools = {
-        "review",
-        "submit_initial_review",
-        "submit_sync_review",
+        *_REVIEW_SUBMISSION_TOOLS,
         "add_comment",
         "create_issue",
         "resolve_review_thread",
         "resolve_bot_review_threads",
         "proactive_reconciliation_summary",
     }
-    skip_prefixes = ("Skipped:", "Error:", "Deferred:")
     for r in results:
         tool = getattr(r, "tool", "")
         success = getattr(r, "success", False)
-        detail = str(getattr(r, "detail", "") or "")
         if tool in writeback_tools and success:
-            if tool in ("review", "submit_initial_review", "submit_sync_review"):
-                if detail.startswith(skip_prefixes):
-                    continue
-                act = getattr(r, "action_result", None)
-                act_text = (
-                    act.get("result", "")
-                    if isinstance(act, dict)
-                    else (act if isinstance(act, str) else "")
-                )
-                if isinstance(act_text, str) and act_text.startswith(skip_prefixes):
-                    continue
+            if tool in _REVIEW_SUBMISSION_TOOLS:
+                if _is_submitted_review_result(r):
+                    return True
+                continue
             return True
     return False
 
@@ -1519,8 +1528,7 @@ def execute_agent_event(
         executed_model = _resolve_session_active_model(
             final_session, getattr(agent, "_current_model_name", None)
         )
-        review_submission_tools = {"review", "submit_initial_review", "submit_sync_review"}
-        has_review_action = any(r.tool in review_submission_tools and r.success for r in results)
+        has_review_action = any(r.tool in _REVIEW_SUBMISSION_TOOLS and r.success for r in results)
 
         is_comment_reconciliation = False
         if policy.mode != Mode.FORMAL_AUDIT and not has_review_action and emitted_texts:
@@ -1542,10 +1550,11 @@ def execute_agent_event(
                 )
 
         has_investigated = any(r.tool in {"read_file", "search_files", "list_dir"} for r in results)
-        if (
-            policy.mode == Mode.FORMAL_AUDIT or is_comment_reconciliation
-        ) and not has_review_action:
-            if is_code_audit and not has_investigated:
+        if policy.mode == Mode.FORMAL_AUDIT or is_comment_reconciliation:
+            if has_review_action:
+                if pr_number and head_sha and any(_is_submitted_review_result(r) for r in results):
+                    review_checkpoint_manager.mark_completed(repo_full_name, pr_number, head_sha)
+            elif is_code_audit and not has_investigated:
                 logger.warning(
                     "⚠️ [Investigation Gate] Code audit completed without any investigative tool calls (%s); suppressing ungrounded review writeback.",
                     trace_id[-4:],

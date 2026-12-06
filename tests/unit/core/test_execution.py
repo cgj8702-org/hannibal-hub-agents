@@ -756,14 +756,20 @@ async def test_execute_adk_runner_max_llm_calls_default_and_env(
 
 
 def test_agent_plugins_iteration_and_guardrail_budget() -> None:
-    """Verify WebhookAgent initializes iteration budget to 20 turns and guardrail window to 4."""
+    """Verify WebhookAgent attaches safety plugins without context-mutating pruning plugins."""
     from webhook_agent.core.agent_definition import WebhookAgent
+    from webhook_agent.core.guardrails import GuardrailsPlugin, IterationBudgetPlugin
+    from webhook_agent.core.sanitizer_plugin import PromptSanitizerPlugin
 
     agent = WebhookAgent(dry_run=True)
+    assert len(agent._app.plugins) == 3
+    assert isinstance(agent._app.plugins[0], IterationBudgetPlugin)
     assert agent._app.plugins[0].max_turns == 20
     assert agent._app.plugins[0].max_tool_calls == 25
+    assert isinstance(agent._app.plugins[1], GuardrailsPlugin)
     assert agent._app.plugins[1].failure_threshold == 6
     assert agent._app.plugins[1].no_progress_window == 4
+    assert isinstance(agent._app.plugins[2], PromptSanitizerPlugin)
 
 
 def test_second_sender_on_same_pr_shares_session_history() -> None:
@@ -3871,3 +3877,80 @@ def test_jittered_exponential_backoff_caps_at_backoff_max(
     assert results[0].success is True
     delays = [call.args[0] for call in mock_sleep.call_args_list]
     assert delays == [2.5, 5.0, 5.0]
+
+
+def test_tool_submitted_review_marks_checkpoint_completed() -> None:
+    """Formal audits submitted via review tools must mark the commit checkpoint completed."""
+    mock_agent = _make_mock_execution_agent()
+
+    async def _runner_tool_review(*_args: Any, **kwargs: Any) -> None:
+        kwargs["results"].append(
+            ActionResult(
+                tool="submit_sync_review",
+                success=True,
+                detail="tool executed: {'result': 'Submitted review (APPROVE): https://github.com/owner/repo/pull/42#pullrequestreview-1'}",
+                action_result={
+                    "result": "Submitted review (APPROVE): https://github.com/owner/repo/pull/42#pullrequestreview-1"
+                },
+            )
+        )
+
+    with (
+        patch("webhook_agent.core.execution._resolve_tier", return_value="free"),
+        patch("webhook_agent.core.execution.get_active_api_key", return_value="same-key"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_completed"
+        ) as mock_mark_done,
+        patch("webhook_agent.core.execution._execute_adk_runner", side_effect=_runner_tool_review),
+    ):
+        results = execute_agent_event(
+            agent=mock_agent,
+            event_data=_make_pr_audit_event(),
+            gh_client=MagicMock(),
+            trace_id="trace-tool-mark-done",
+        )
+
+    assert len(results) == 1
+    mock_mark_done.assert_called_once_with("owner/repo", 42, "sha-abc")
+
+
+def test_skipped_tool_review_does_not_mark_checkpoint_completed() -> None:
+    """Skipped or deferred tool results must not falsely mark the checkpoint completed."""
+    mock_agent = _make_mock_execution_agent()
+
+    async def _runner_deferred(*_args: Any, **kwargs: Any) -> None:
+        kwargs["results"].append(
+            ActionResult(
+                tool="submit_sync_review",
+                success=True,
+                detail="tool executed: {'result': 'Deferred: PR head moved'}",
+                action_result={"result": "Deferred: PR head moved"},
+            )
+        )
+
+    with (
+        patch("webhook_agent.core.execution._resolve_tier", return_value="free"),
+        patch("webhook_agent.core.execution.get_active_api_key", return_value="same-key"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_completed"
+        ) as mock_mark_done,
+        patch("webhook_agent.core.execution._execute_adk_runner", side_effect=_runner_deferred),
+    ):
+        execute_agent_event(
+            agent=mock_agent,
+            event_data=_make_pr_audit_event(),
+            gh_client=MagicMock(),
+            trace_id="trace-tool-deferred",
+        )
+
+    mock_mark_done.assert_not_called()

@@ -14,6 +14,7 @@ import contextlib
 import inspect
 import logging
 import os
+import re
 from typing import Any
 
 from google.adk.agents.callback_context import CallbackContext
@@ -610,15 +611,25 @@ async def after_model_callback(
     return None
 
 
-_SENSITIVE_ARG_SUBSTRINGS = ("token", "key", "secret", "password", "auth", "credential")
+_SENSITIVE_ARG_SUBSTRINGS = ("token", "secret", "password", "auth", "credential")
+_SENSITIVE_KEY_EXACT = frozenset({"key", "apikey", "accesskey", "privatekey", "secretkey"})
+
+
+def _is_sensitive_arg_name(name: str) -> bool:
+    """Return True when a parameter name represents credentials rather than words like 'keyword'."""
+    k_lower = name.lower()
+    if any(sens in k_lower for sens in _SENSITIVE_ARG_SUBSTRINGS):
+        return True
+    camel_split = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()
+    segments = [seg for seg in re.split(r"[_\-\s]+", camel_split) if seg]
+    return "key" in segments or k_lower.replace("_", "").replace("-", "") in _SENSITIVE_KEY_EXACT
 
 
 def _format_tool_args_for_logging(args: dict[str, Any], max_val_len: int = 120) -> dict[str, Any]:
     """Format tool argument key-value pairs safely for operational logging."""
     formatted: dict[str, Any] = {}
     for k, v in args.items():
-        k_lower = k.lower()
-        if any(sens in k_lower for sens in _SENSITIVE_ARG_SUBSTRINGS):
+        if _is_sensitive_arg_name(k):
             formatted[k] = "[REDACTED]"
             continue
 

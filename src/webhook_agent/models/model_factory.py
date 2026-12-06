@@ -150,9 +150,21 @@ class RateLimitedGemini(Gemini):
     async def generate_content_async(
         self, llm_request: Any, stream: bool = False
     ) -> AsyncGenerator[Any]:
-        from webhook_agent.models.model_chain import get_active_model
+        raw_req_model = getattr(llm_request, "model", None)
+        raw_self_model = getattr(self, "model", None)
+        model_name = (
+            raw_req_model.strip()
+            if isinstance(raw_req_model, str) and raw_req_model.strip()
+            else (
+                raw_self_model.strip()
+                if isinstance(raw_self_model, str) and raw_self_model.strip()
+                else ""
+            )
+        )
+        if not model_name:
+            from webhook_agent.models.model_chain import get_active_model
 
-        model_name = getattr(llm_request, "model", getattr(self, "model", get_active_model()))
+            model_name = get_active_model()
         active_tier = _resolve_tier()
         if not getattr(llm_request, "_rate_limit_checked", False):
             estimated_tokens = 0
