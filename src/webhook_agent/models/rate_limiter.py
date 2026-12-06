@@ -164,16 +164,16 @@ def resolve_webhook_api_key() -> tuple[str, str, str]:
     from webhook_agent.models.secret_manager import resolve_secret
 
     tier = _resolve_tier()
-    secret_name = "WEBHOOK_PAID_KEY" if tier == "paid" else "WEBHOOK_FREE_KEY"
-    api_key = resolve_secret(secret_name)
-    if not api_key or api_key.lower() in ("dummy", "dummy-key-for-dev", "none"):
+    env_var = "WEBHOOK_PAID_KEY" if tier == "paid" else "WEBHOOK_FREE_KEY"
+    resolved_val = resolve_secret(env_var)
+    if not resolved_val or resolved_val.lower() in ("dummy", "dummy-key-for-dev", "none"):
         if "PYTEST_CURRENT_TEST" in os.environ:
-            pytest_key = (
+            pytest_val = (
                 os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "pytest_autokey"
             )
-            return (pytest_key, "PYTEST_ENVIRONMENT", tier)
-        raise RuntimeError(f"CRITICAL: Missing required secret '{secret_name}'")
-    return (api_key, secret_name, tier)
+            return (pytest_val, "PYTEST_ENVIRONMENT", tier)
+        raise RuntimeError(f"CRITICAL: Missing required secret '{env_var}'")
+    return (resolved_val, env_var, tier)
 
 
 def get_active_api_key() -> str:

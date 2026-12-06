@@ -119,6 +119,7 @@ async def test_rate_limited_gemini_skips_count_tokens_when_rate_limit_checked(
 
     from webhook_agent.models.rate_limiter import rpm_waiter
 
+    monkeypatch.setenv("WEBHOOK_TIER", "free")
     model = RateLimitedGemini(model="gemini-3.5-flash-lite", client_kwargs={"api_key": "test_key"})
     mock_api_client = MagicMock()
     mock_api_client.aio.models.count_tokens = AsyncMock()
@@ -156,6 +157,7 @@ async def test_rate_limited_gemini_calls_count_tokens_when_not_checked(
 
     from webhook_agent.models.rate_limiter import rpm_waiter
 
+    monkeypatch.setenv("WEBHOOK_TIER", "free")
     model = RateLimitedGemini(model="gemini-3.5-flash-lite", client_kwargs={"api_key": "test_key"})
     mock_api_client = MagicMock()
     mock_ct_resp = MagicMock()
