@@ -51,6 +51,8 @@ _MAX_EVENT_ATTEMPTS = int(os.environ.get("MAX_AGENT_EVENT_ATTEMPTS") or "8")
 _BACKOFF_BASE = float(os.environ.get("AGENT_BACKOFF_BASE") or "1.0")
 _BACKOFF_MAX = float(os.environ.get("AGENT_BACKOFF_MAX") or "30.0")
 _BACKOFF_JITTER = float(os.environ.get("AGENT_BACKOFF_JITTER") or "0.5")
+# Safety cap on consecutive circuit-breaker skips per attempt.
+_MAX_CIRCUIT_BREAKER_SKIPS = 16
 
 
 def _normalize_model_name(model_name: Any) -> str:
@@ -1053,12 +1055,14 @@ def execute_agent_event(
                 # Circuit breaker: skip depleted models before executing inference,
                 # without consuming an attempt slot in _MAX_EVENT_ATTEMPTS.
                 skipped_models: set[str] = set()
-                while (
-                    isinstance(getattr(agent, "_current_model_name", None), str)
-                    and agent._current_model_name.strip()
-                    and _DEPLETED_MODEL_REGISTRY.is_depleted(agent._current_model_name)
-                ):
-                    depleted_model = agent._current_model_name
+                for _ in range(_MAX_CIRCUIT_BREAKER_SKIPS):
+                    depleted_model = getattr(agent, "_current_model_name", None)
+                    if not (
+                        isinstance(depleted_model, str)
+                        and depleted_model.strip()
+                        and _DEPLETED_MODEL_REGISTRY.is_depleted(depleted_model)
+                    ):
+                        break
                     norm_depleted = _normalize_model_name(depleted_model)
                     if norm_depleted in skipped_models:
                         circuit_breaker_exhausted = True
@@ -1091,6 +1095,8 @@ def execute_agent_event(
                         break
                     agent._current_model_name = cascade_model
                     model_attempts = 0
+                else:
+                    circuit_breaker_exhausted = True
 
                 if circuit_breaker_exhausted:
                     rate_limited = True
