@@ -186,3 +186,26 @@ def test_firestore_registry_updates_when_cooldown_extended() -> None:
     assert mock_db.collection().document().set.call_count == 2
     _, cooldown2 = registry._local_depleted["free_gemini-3.5-flash-lite"]
     assert cooldown2 == 86400.0
+
+
+def test_mark_depleted_none_error_preserves_existing_shorter_cooldown() -> None:
+    """Passing error=None must not overwrite an active 60s depletion with the 1h default."""
+    from unittest.mock import MagicMock
+
+    registry = FirestoreDepletedModelRegistry()
+    mock_db = MagicMock()
+    registry._db = mock_db
+    registry._initialized = True
+
+    rpm_err = Exception("429 RESOURCE_EXHAUSTED: PerMinute quota exceeded")
+    registry.mark_depleted("gemini-3.5-flash-lite", error=rpm_err)
+    assert mock_db.collection().document().set.call_count == 1
+    first_ts, first_cooldown = registry._local_depleted["free_gemini-3.5-flash-lite"]
+    assert first_cooldown == 60.0
+
+    # Circuit breaker cascades with error=None; active 60s cooldown must remain intact.
+    registry.mark_depleted("gemini-3.5-flash-lite", error=None)
+    assert mock_db.collection().document().set.call_count == 1
+    second_ts, second_cooldown = registry._local_depleted["free_gemini-3.5-flash-lite"]
+    assert second_ts == first_ts
+    assert second_cooldown == 60.0

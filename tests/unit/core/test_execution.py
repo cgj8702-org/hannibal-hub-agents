@@ -2889,7 +2889,7 @@ def test_rate_limit_exhaustion_clears_partial_results_and_never_marks_completed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Quota exhaustion sets rate_limited, clears partial results/texts, and skips mark_completed."""
-    monkeypatch.setattr("webhook_agent.core.execution._MAX_RETRIES", 1)
+    monkeypatch.setattr("webhook_agent.core.execution._MAX_EVENT_ATTEMPTS", 1)
     mock_agent = _make_mock_execution_agent()
     mock_agent._advance_model_chain.return_value = None
 
@@ -2936,6 +2936,7 @@ def test_rate_limit_exhaustion_clears_partial_results_and_never_marks_completed(
     assert len(results) == 1
     assert results[0].tool == "plan"
     assert results[0].success is False
+    assert "1 event attempts" in results[0].detail
     assert all(r.tool != "read_file" for r in results)
 
 
@@ -3548,3 +3549,325 @@ def test_execute_agent_event_records_cascaded_model_in_state_and_event_data() ->
     assert mock_session.state["model_name"] == "gemini-3.1-flash-lite"
     assert event_data["executed_model"] == "gemini-3.1-flash-lite"
     assert appended_events[-1].actions.state_delta["active_model"] == "gemini-3.1-flash-lite"
+
+
+def test_circuit_breaker_skips_multiple_depleted_models_without_consuming_event_attempts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Circuit breaker skips consecutive depleted models before inference with zero attempt penalty."""
+    from webhook_agent.models.depleted_registry import FirestoreDepletedModelRegistry
+
+    registry = FirestoreDepletedModelRegistry()
+    registry.mark_depleted("gemini-3.5-flash-lite", error=RuntimeError("429 quota"))
+    registry.mark_depleted("gemini-3.1-flash-lite", error=RuntimeError("429 quota"))
+
+    monkeypatch.setattr("webhook_agent.core.execution._DEPLETED_MODEL_REGISTRY", registry)
+    monkeypatch.setattr("webhook_agent.core.execution._MAX_EVENT_ATTEMPTS", 2)
+    monkeypatch.setattr("webhook_agent.core.execution._MAX_MODEL_ATTEMPTS", 5)
+
+    mock_agent = _make_mock_execution_agent()
+    mock_agent._current_model_name = "gemini-3.5-flash-lite"
+    cascade_order = iter(["gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-3.6-flash"])
+
+    def _cascade(**_kwargs: Any) -> str:
+        next_m = next(cascade_order)
+        mock_agent._current_model_name = next_m
+        return next_m
+
+    mock_agent._advance_model_chain.side_effect = _cascade
+
+    seen_models: list[str] = []
+
+    async def _runner_fail_once_on_healthy(*_args: Any, **kwargs: Any) -> None:
+        seen_models.append(mock_agent._current_model_name)
+        if len(seen_models) == 1:
+            raise RuntimeError("503 Service Unavailable")
+        kwargs["results"].append(
+            ActionResult(
+                tool="submit_initial_review",
+                success=True,
+                detail="Submitted review",
+                action_result="Submitted review",
+            )
+        )
+
+    event_data = _make_pr_audit_event()
+    with (
+        patch(
+            "webhook_agent.core.execution._select_model_for_event",
+            return_value="gemini-3.5-flash-lite",
+        ),
+        patch("webhook_agent.core.execution._resolve_tier", return_value="free"),
+        patch("webhook_agent.core.execution.get_active_api_key", return_value="same-key"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.mark_rate_limited") as rl,
+        patch(
+            "webhook_agent.core.execution._execute_adk_runner",
+            side_effect=_runner_fail_once_on_healthy,
+        ),
+        patch("webhook_agent.core.execution.asyncio.sleep", new_callable=AsyncMock),
+    ):
+        results = execute_agent_event(
+            agent=mock_agent,
+            event_data=event_data,
+            gh_client=MagicMock(),
+            trace_id="trace-cb-multi-skip",
+        )
+
+    assert seen_models == ["gemini-3.6-flash", "gemini-3.6-flash"]
+    assert len(results) == 1
+    assert results[0].success is True
+    assert event_data["executed_model"] == "gemini-3.6-flash"
+    rl.assert_not_called()
+
+
+def test_circuit_breaker_all_models_depleted_marks_rate_limited_and_skips_finalize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When every candidate model is depleted upfront, abort, mark rate_limited, and skip finalize."""
+    from webhook_agent.models.depleted_registry import FirestoreDepletedModelRegistry
+
+    registry = FirestoreDepletedModelRegistry()
+    registry.mark_depleted("gemini-3.5-flash-lite", error=RuntimeError("429 quota"))
+    registry.mark_depleted("gemini-3.1-flash-lite", error=RuntimeError("429 quota"))
+
+    monkeypatch.setattr("webhook_agent.core.execution._DEPLETED_MODEL_REGISTRY", registry)
+
+    mock_agent = _make_mock_execution_agent()
+    mock_agent._current_model_name = "gemini-3.5-flash-lite"
+    cascade_order = iter(["gemini-3.1-flash-lite", None])
+
+    def _cascade(**_kwargs: Any) -> str | None:
+        next_m = next(cascade_order)
+        if next_m is not None:
+            mock_agent._current_model_name = next_m
+        return next_m
+
+    mock_agent._advance_model_chain.side_effect = _cascade
+
+    with (
+        patch(
+            "webhook_agent.core.execution._select_model_for_event",
+            return_value="gemini-3.5-flash-lite",
+        ),
+        patch("webhook_agent.core.execution._resolve_tier", return_value="free"),
+        patch("webhook_agent.core.execution.get_active_api_key", return_value="same-key"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_rate_limited"
+        ) as mock_mark_rl,
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_completed"
+        ) as mock_mark_done,
+        patch("webhook_agent.core.execution._submit_formal_review") as mock_submit,
+        patch("webhook_agent.core.execution._execute_adk_runner") as mock_runner,
+    ):
+        results = execute_agent_event(
+            agent=mock_agent,
+            event_data=_make_pr_audit_event(),
+            gh_client=MagicMock(),
+            trace_id="trace-cb-all-depleted",
+        )
+
+    mock_runner.assert_not_called()
+    mock_submit.assert_not_called()
+    mock_mark_done.assert_not_called()
+    mock_mark_rl.assert_called_once_with(
+        repo="owner/repo",
+        pr_number=42,
+        head_sha="sha-abc",
+        error_message="All candidate models depleted",
+        retry_after_seconds=None,
+    )
+    assert len(results) == 1
+    assert results[0].tool == "plan"
+    assert results[0].success is False
+    assert "all candidate models depleted" in results[0].detail.lower()
+
+
+def test_per_model_budget_resets_on_model_switch_and_enforces_event_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Switching models resets model_attempts so each model gets its full per-model retry budget."""
+    monkeypatch.setattr("webhook_agent.core.execution._MAX_MODEL_ATTEMPTS", 3)
+    monkeypatch.setattr("webhook_agent.core.execution._MAX_EVENT_ATTEMPTS", 8)
+
+    mock_agent = _make_mock_execution_agent()
+    mock_agent._current_model_name = "model-a"
+    # Fail 1 on model-a -> stays model-a (1 attempt)
+    # Fail 2 on model-a -> switches to model-b (2 attempts; MUST reset model_attempts to 0)
+    # Fail 1, 2 on model-b -> stays model-b
+    # Fail 3 on model-b -> hits _MAX_MODEL_ATTEMPTS=3 and forces failover to model-c
+    cascade_responses = iter(["model-a", "model-b", "model-b", "model-b", "model-c"])
+
+    def _cascade(**_kwargs: Any) -> str:
+        next_m = next(cascade_responses)
+        mock_agent._current_model_name = next_m
+        return next_m
+
+    mock_agent._advance_model_chain.side_effect = _cascade
+
+    seen_models: list[str] = []
+
+    async def _runner(*_args: Any, **kwargs: Any) -> None:
+        seen_models.append(mock_agent._current_model_name)
+        if mock_agent._current_model_name != "model-c":
+            raise RuntimeError("503 Service Unavailable")
+        kwargs["results"].append(
+            ActionResult(
+                tool="submit_initial_review",
+                success=True,
+                detail="Submitted review",
+                action_result="Submitted review",
+            )
+        )
+
+    with (
+        patch("webhook_agent.core.execution._select_model_for_event", return_value="model-a"),
+        patch("webhook_agent.core.execution._resolve_tier", return_value="free"),
+        patch("webhook_agent.core.execution.get_active_api_key", return_value="same-key"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch("webhook_agent.core.execution._execute_adk_runner", side_effect=_runner),
+        patch("webhook_agent.core.execution.asyncio.sleep", new_callable=AsyncMock),
+    ):
+        results = execute_agent_event(
+            agent=mock_agent,
+            event_data=_make_pr_audit_event(),
+            gh_client=MagicMock(),
+            trace_id="trace-budget-reset",
+        )
+
+    assert seen_models == ["model-a", "model-a", "model-b", "model-b", "model-b", "model-c"]
+    assert len(results) == 1
+    assert results[0].success is True
+
+
+def test_per_event_attempt_cap_terminates_across_model_failovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_MAX_EVENT_ATTEMPTS caps total attempts across models and marks checkpoint rate_limited."""
+    monkeypatch.setattr("webhook_agent.core.execution._MAX_MODEL_ATTEMPTS", 2)
+    monkeypatch.setattr("webhook_agent.core.execution._MAX_EVENT_ATTEMPTS", 3)
+
+    mock_agent = _make_mock_execution_agent()
+    mock_agent._current_model_name = "model-a"
+    cascade_responses = iter(["model-a", "model-b"])
+
+    def _cascade(**_kwargs: Any) -> str:
+        next_m = next(cascade_responses)
+        mock_agent._current_model_name = next_m
+        return next_m
+
+    mock_agent._advance_model_chain.side_effect = _cascade
+
+    attempts = 0
+
+    async def _always_fail(*_args: Any, **_kwargs: Any) -> None:
+        nonlocal attempts
+        attempts += 1
+        raise RuntimeError("503 Service Unavailable")
+
+    with (
+        patch("webhook_agent.core.execution._select_model_for_event", return_value="model-a"),
+        patch("webhook_agent.core.execution._resolve_tier", return_value="free"),
+        patch("webhook_agent.core.execution.get_active_api_key", return_value="same-key"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_rate_limited"
+        ) as mock_mark_rl,
+        patch("webhook_agent.core.execution._execute_adk_runner", side_effect=_always_fail),
+        patch("webhook_agent.core.execution.asyncio.sleep", new_callable=AsyncMock),
+    ):
+        results = execute_agent_event(
+            agent=mock_agent,
+            event_data=_make_pr_audit_event(),
+            gh_client=MagicMock(),
+            trace_id="trace-event-cap",
+        )
+
+    assert attempts == 3
+    mock_mark_rl.assert_called_once()
+    assert len(results) == 1
+    assert results[0].tool == "plan"
+    assert results[0].success is False
+    assert "3 event attempts" in results[0].detail
+
+
+def test_jittered_exponential_backoff_caps_at_backoff_max(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Retry backoff grows exponentially with jitter and never exceeds _BACKOFF_MAX."""
+    monkeypatch.setattr("webhook_agent.core.execution._BACKOFF_BASE", 2.0)
+    monkeypatch.setattr("webhook_agent.core.execution._BACKOFF_JITTER", 0.5)
+    monkeypatch.setattr("webhook_agent.core.execution._BACKOFF_MAX", 5.0)
+    monkeypatch.setattr("webhook_agent.core.execution._MAX_MODEL_ATTEMPTS", 10)
+    monkeypatch.setattr("webhook_agent.core.execution._MAX_EVENT_ATTEMPTS", 4)
+
+    mock_agent = _make_mock_execution_agent()
+    mock_agent._current_model_name = "gemini-3.5-flash-lite"
+    mock_agent._advance_model_chain.return_value = "gemini-3.5-flash-lite"
+
+    attempts = 0
+
+    async def _fail_three_then_ok(*_args: Any, **kwargs: Any) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 3:
+            raise RuntimeError("429 RESOURCE_EXHAUSTED")
+        kwargs["results"].append(
+            ActionResult(
+                tool="submit_initial_review",
+                success=True,
+                detail="Submitted review",
+                action_result="Submitted review",
+            )
+        )
+
+    with (
+        patch(
+            "webhook_agent.core.execution._select_model_for_event",
+            return_value="gemini-3.5-flash-lite",
+        ),
+        patch("webhook_agent.core.execution._resolve_tier", return_value="free"),
+        patch("webhook_agent.core.execution.get_active_api_key", return_value="same-key"),
+        patch(
+            "webhook_agent.core.execution.extract_rate_limit_details",
+            return_value={},
+        ),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch("webhook_agent.core.execution._execute_adk_runner", side_effect=_fail_three_then_ok),
+        patch("webhook_agent.core.execution.random.uniform", side_effect=lambda _a, b: b * 0.5),
+        patch("webhook_agent.core.execution.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+    ):
+        results = execute_agent_event(
+            agent=mock_agent,
+            event_data=_make_pr_audit_event(),
+            gh_client=MagicMock(),
+            trace_id="trace-jitter-backoff",
+        )
+
+    assert attempts == 4
+    assert len(results) == 1
+    assert results[0].success is True
+    delays = [call.args[0] for call in mock_sleep.call_args_list]
+    assert delays == [2.5, 5.0, 5.0]
