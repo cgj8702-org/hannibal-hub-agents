@@ -170,8 +170,9 @@ async def _execute_adk_runner(
     if the model terminates Turn 1 without executing investigative tools (read_file, search_files, list_dir),
     or fails review validation, it prompts for mandatory exploration/fixup before accepting the final review.
     """
+    # Exceeds IterationBudgetPlugin(max_turns=20) so graceful handoff fires before ADK hard-aborts.
     max_llm_calls = int(
-        os.environ.get("MAX_AUDITOR_LLM_CALLS") or os.environ.get("ADK_MAX_LLM_CALLS") or "15"
+        os.environ.get("MAX_AUDITOR_LLM_CALLS") or os.environ.get("ADK_MAX_LLM_CALLS") or "25"
     )
     run_config = RunConfig(max_llm_calls=max_llm_calls)
     investigative_tools = {"read_file", "search_files", "list_dir"}

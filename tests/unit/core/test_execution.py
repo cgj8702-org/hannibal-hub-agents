@@ -712,7 +712,7 @@ def test_search_files_during_agent_event_resolves_inside_pr_workspace(tmp_path: 
 async def test_execute_adk_runner_max_llm_calls_default_and_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify _execute_adk_runner configures max_llm_calls default to 10 and respects env overrides."""
+    """Verify _execute_adk_runner configures max_llm_calls default to 25 and respects env overrides."""
     from google.genai import types as genai_types
 
     captured_run_configs = []
@@ -738,10 +738,10 @@ async def test_execute_adk_runner_max_llm_calls_default_and_env(
         emitted_texts=[],
     )
     assert len(captured_run_configs) == 1
-    assert captured_run_configs[0].max_llm_calls == 15
+    assert captured_run_configs[0].max_llm_calls == 25
 
     # Test override
-    monkeypatch.setenv("MAX_AUDITOR_LLM_CALLS", "25")
+    monkeypatch.setenv("MAX_AUDITOR_LLM_CALLS", "30")
     await _execute_adk_runner(
         active_runner=runner,
         user_id="user1",
@@ -752,7 +752,7 @@ async def test_execute_adk_runner_max_llm_calls_default_and_env(
         emitted_texts=[],
     )
     assert len(captured_run_configs) == 2
-    assert captured_run_configs[1].max_llm_calls == 25
+    assert captured_run_configs[1].max_llm_calls == 30
 
 
 def test_agent_plugins_iteration_and_guardrail_budget() -> None:
