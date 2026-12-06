@@ -83,6 +83,13 @@ class FirestoreDepletedModelRegistry:
         self, model_name: str, error: Exception | None = None, key_alias: str = ""
     ) -> None:
         """Mark a model (and optional key alias) as depleted across memory and Firestore."""
+        if error is None and self.is_depleted(model_name, key_alias=key_alias):
+            logger.debug(
+                "Model '%s' is already actively depleted; skipping error=None refresh",
+                _doc_id(model_name, key_alias),
+            )
+            return
+
         from webhook_agent.models.rate_limiter import extract_rate_limit_details
 
         cooldown = self.default_cooldown

@@ -43,17 +43,21 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("webhook_agent.core.execution")
 
-_MAX_RETRIES = int(
-    os.environ.get("PRIMARY_MODEL_MAX_RETRIES") or os.environ.get("GEMMA_MODEL_MAX_RETRIES") or "10"
-)
 # Per-model retry budget: max attempts on a single model before cascading to the next.
 _MAX_MODEL_ATTEMPTS = int(os.environ.get("MAX_MODEL_ATTEMPTS") or "3")
 # Per-event retry budget: max total attempts across all models before giving up.
 _MAX_EVENT_ATTEMPTS = int(os.environ.get("MAX_AGENT_EVENT_ATTEMPTS") or "8")
-# Jittered exponential backoff: base * 2^attempt + uniform(0, jitter*base), capped.
+# Jittered exponential backoff: base * 2^attempt * (1 + uniform(0, jitter)), capped.
 _BACKOFF_BASE = float(os.environ.get("AGENT_BACKOFF_BASE") or "1.0")
 _BACKOFF_MAX = float(os.environ.get("AGENT_BACKOFF_MAX") or "30.0")
 _BACKOFF_JITTER = float(os.environ.get("AGENT_BACKOFF_JITTER") or "0.5")
+
+
+def _normalize_model_name(model_name: Any) -> str:
+    """Normalize a model identifier for loop-detection and failover comparisons."""
+    if isinstance(model_name, str):
+        return model_name.replace("models/", "").strip().lower()
+    return str(model_name)
 
 
 def _is_quota_exceeded_error(
@@ -1041,9 +1045,59 @@ def execute_agent_event(
             else ""
         )
 
+        est_prompt_tokens = (len(base_prompt_text) // 4) if base_prompt_text else None
         model_attempts = 0
+        circuit_breaker_exhausted = False
         for attempt in range(_MAX_EVENT_ATTEMPTS):
             try:
+                # Circuit breaker: skip depleted models before executing inference,
+                # without consuming an attempt slot in _MAX_EVENT_ATTEMPTS.
+                skipped_models: set[str] = set()
+                while (
+                    isinstance(getattr(agent, "_current_model_name", None), str)
+                    and agent._current_model_name.strip()
+                    and _DEPLETED_MODEL_REGISTRY.is_depleted(agent._current_model_name)
+                ):
+                    depleted_model = agent._current_model_name
+                    norm_depleted = _normalize_model_name(depleted_model)
+                    if norm_depleted in skipped_models:
+                        circuit_breaker_exhausted = True
+                        break
+                    skipped_models.add(norm_depleted)
+                    logger.warning(
+                        "🚫 Circuit breaker: model %s is depleted; cascading before attempt %d/%d (trace: %s)",
+                        depleted_model,
+                        attempt + 1,
+                        _MAX_EVENT_ATTEMPTS,
+                        trace_id[-4:],
+                        extra={
+                            "json_fields": {
+                                "event_type": "circuit_breaker_depleted",
+                                "model": depleted_model,
+                                "attempt": attempt + 1,
+                                "max_event_attempts": _MAX_EVENT_ATTEMPTS,
+                                "trace_id": trace_id,
+                            }
+                        },
+                    )
+                    cascade_model = agent._advance_model_chain(
+                        error=None, estimated_tokens=est_prompt_tokens
+                    )
+                    if (
+                        cascade_model is None
+                        or _normalize_model_name(cascade_model) == norm_depleted
+                    ):
+                        circuit_breaker_exhausted = True
+                        break
+                    agent._current_model_name = cascade_model
+                    model_attempts = 0
+
+                if circuit_breaker_exhausted:
+                    rate_limited = True
+                    results.clear()
+                    emitted_texts.clear()
+                    break
+
                 current_model = getattr(agent, "_current_model_name", None)
                 if isinstance(current_model, str) and current_model.strip():
                     clean_model = current_model.strip()
@@ -1052,37 +1106,6 @@ def execute_agent_event(
                 current_tier_val = getattr(agent, "_current_tier", None) or active_tier
                 if isinstance(current_tier_val, str) and current_tier_val.strip():
                     deterministic_state["active_tier"] = current_tier_val.strip()
-
-                # Circuit breaker: skip any model currently marked depleted.
-                # Note: we do NOT increment `attempt` here — skipping a depleted model
-                # should not consume an event attempt slot.
-                if _DEPLETED_MODEL_REGISTRY.is_depleted(agent._current_model_name):
-                    logger.warning(
-                        "🚫 Circuit breaker: model %s is depleted; cascading before attempt %d/%d (trace: %s)",
-                        agent._current_model_name,
-                        attempt + 1,
-                        _MAX_EVENT_ATTEMPTS,
-                        trace_id[-4:],
-                        extra={
-                            "json_fields": {
-                                "event_type": "circuit_breaker_depleted",
-                                "model": agent._current_model_name,
-                                "attempt": attempt + 1,
-                                "max_event_attempts": _MAX_EVENT_ATTEMPTS,
-                                "trace_id": trace_id,
-                            }
-                        },
-                    )
-                    cascade_model = agent._advance_model_chain(error=None, estimated_tokens=None)
-                    if cascade_model is None:
-                        results.clear()
-                        emitted_texts.clear()
-                        break
-                    # Do NOT set model_attempts = 0 and do NOT continue here.
-                    # Instead, fall through to the model inference section,
-                    # but with a fresh model. The attempt counter will be
-                    # incremented only after actual inference.
-                    agent._current_model_name = cascade_model
 
                 if user_message.parts and hasattr(user_message.parts[0], "text"):
                     user_message.parts[0].text = base_prompt_text
@@ -1282,18 +1305,17 @@ def execute_agent_event(
                         return
 
                     # Per-model budget: force cascade if this model has been tried too many times.
-                    est_prompt_tokens = (len(base_prompt_text) // 4) if base_prompt_text else None
                     model_before = agent._current_model_name
                     model_attempts += 1
                     if model_attempts >= _MAX_MODEL_ATTEMPTS and attempt < _MAX_EVENT_ATTEMPTS - 1:
                         logger.warning(
                             "📉 Per-model attempt budget exhausted for %s; cascading (trace: %s)",
-                            agent._current_model_name,
+                            model_before,
                             trace_id[-4:],
                             extra={
                                 "json_fields": {
                                     "event_type": "per_model_budget_exhausted",
-                                    "model": agent._current_model_name,
+                                    "model": model_before,
                                     "model_attempts": model_attempts,
                                     "max_model_attempts": _MAX_MODEL_ATTEMPTS,
                                     "trace_id": trace_id,
@@ -1307,12 +1329,13 @@ def execute_agent_event(
                             results.clear()
                             emitted_texts.clear()
                             break
+                        agent._current_model_name = budget_next_model
                         model_attempts = 0
                         retry_delay = 0.5
                         logger.warning(
                             "🔁 Forced model failover after per-model budget (trace: %s): %s -> %s (delay: %.1fs)",
                             trace_id[-4:],
-                            agent._current_model_name,
+                            model_before,
                             budget_next_model,
                             retry_delay,
                             extra={
@@ -1352,6 +1375,9 @@ def execute_agent_event(
                                 results.clear()
                                 emitted_texts.clear()
                                 break
+                            agent._current_model_name = next_model
+                        if _normalize_model_name(next_model) != _normalize_model_name(model_before):
+                            model_attempts = 0
                         err_s = str(e).lower()
                         quota_type = rate_details.get("quota_type")
                         is_tpm = (
@@ -1436,34 +1462,48 @@ def execute_agent_event(
         if fatal_error is not None:
             raise fatal_error
 
-        if last_error and _is_transient_error(last_error):
-            logger.debug(
-                "All retry attempts exhausted (trace: %s): retrying model was unavailable",
-                trace_id[-4:],
-            )
-            logger.error(
-                "Model unavailable after %d event attempts (trace: %s)",
-                _MAX_EVENT_ATTEMPTS,
-                trace_id[-4:],
-            )
+        if circuit_breaker_exhausted or (last_error and _is_transient_error(last_error)):
+            if last_error is not None and _is_transient_error(last_error):
+                logger.debug(
+                    "All retry attempts exhausted (trace: %s): retrying model was unavailable",
+                    trace_id[-4:],
+                )
+                logger.error(
+                    "Model unavailable after %d event attempts (trace: %s)",
+                    _MAX_EVENT_ATTEMPTS,
+                    trace_id[-4:],
+                )
+                error_msg = str(last_error)
+                rate_details = extract_rate_limit_details(last_error)
+                retry_seconds = rate_details.get("retry_after_seconds")
+                failure_detail = (
+                    f"Model unavailable after {_MAX_EVENT_ATTEMPTS} event attempts: {last_error}"
+                )
+            else:
+                logger.error(
+                    "All candidate models are depleted; aborting event before inference (trace: %s)",
+                    trace_id[-4:],
+                )
+                error_msg = "All candidate models depleted"
+                retry_seconds = None
+                failure_detail = "Model unavailable: all candidate models depleted"
+
             rate_limited = True
             results.clear()
             emitted_texts.clear()
             if pr_number and head_sha:
-                rate_details = extract_rate_limit_details(last_error)
-                retry_seconds = rate_details.get("retry_after_seconds")
                 review_checkpoint_manager.mark_rate_limited(
                     repo=repo_full_name,
                     pr_number=pr_number,
                     head_sha=head_sha,
-                    error_message=str(last_error),
+                    error_message=error_msg,
                     retry_after_seconds=retry_seconds,
                 )
             results.append(
                 ActionResult(
                     tool="plan",
                     success=False,
-                    detail=f"Model unavailable after {_MAX_RETRIES} retries: {last_error}",
+                    detail=failure_detail,
                 )
             )
 
