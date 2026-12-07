@@ -91,64 +91,6 @@
       }
     },
     {
-      "name": "models/gemini-2.0-flash-lite",
-      "version": "001",
-      "display_name": "Gemini 2.0 Flash-Lite",
-      "description": "Gemini 2.0 Flash-Lite optimized for cost efficiency and low latency with 4M TPM paid limit.",
-      "input_token_limit": 1048576,
-      "output_token_limit": 8192,
-      "supported_actions": [
-        "generateContent",
-        "countTokens",
-        "createCachedContent",
-        "batchGenerateContent"
-      ],
-      "accessible_tiers": [
-        "paid"
-      ],
-      "rate_limits": {
-        "free": {
-          "rpm": 0,
-          "tpm": 0,
-          "rpd": 0.0
-        },
-        "paid": {
-          "rpm": 4000,
-          "tpm": 4000000,
-          "rpd": 1000000.0
-        }
-      }
-    },
-    {
-      "name": "models/gemini-2.0-flash",
-      "version": "001",
-      "display_name": "Gemini 2.0 Flash",
-      "description": "Gemini 2.0 Flash offering high performance and speed with 4M TPM paid limit.",
-      "input_token_limit": 1048576,
-      "output_token_limit": 8192,
-      "supported_actions": [
-        "generateContent",
-        "countTokens",
-        "createCachedContent",
-        "batchGenerateContent"
-      ],
-      "accessible_tiers": [
-        "paid"
-      ],
-      "rate_limits": {
-        "free": {
-          "rpm": 0,
-          "tpm": 0,
-          "rpd": 0.0
-        },
-        "paid": {
-          "rpm": 2000,
-          "tpm": 4000000,
-          "rpd": 1000000.0
-        }
-      }
-    },
-    {
       "name": "models/gemini-3-flash-preview",
       "version": "3-flash-preview-12-2025",
       "display_name": "Gemini 3 Flash Preview",
@@ -600,5 +542,5 @@
       ]
     }
   ],
-  "updated_at": "2026-12-05T01:37:03.195368+00:00"
+  "updated_at": "2026-12-07T22:26:53.578432+00:00"
 }
