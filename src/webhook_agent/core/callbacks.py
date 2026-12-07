@@ -506,25 +506,29 @@ async def after_model_callback(
     if _is_model_thoughts_logging_enabled():
         thoughts_content = _extract_thoughts_from_response(llm_response)
         response_text = _extract_response_text(llm_response)
+        finish_reason = getattr(llm_response, "finish_reason", None)
+        error_code = getattr(llm_response, "error_code", None)
+        response_fields: dict[str, Any] = {
+            "event_type": "model_response",
+            "model": target_model,
+            "thoughts_preview": thoughts_content[:500]
+            + ("..." if len(thoughts_content) > 500 else ""),
+            "thoughts_length": len(thoughts_content),
+            "response_preview": response_text[:500] + ("..." if len(response_text) > 500 else ""),
+            "response_length": len(response_text),
+            "thoughts_tokens": thoughts_tokens,
+            "candidates_tokens": candidates_tokens,
+        }
+        if finish_reason is not None:
+            response_fields["finish_reason"] = str(finish_reason)
+        if error_code is not None:
+            response_fields["error_code"] = str(error_code)
         logger.debug(
             "🧠 [Model Response] model=%s, thoughts_length=%d, response_length=%d",
             target_model,
             len(thoughts_content),
             len(response_text),
-            extra={
-                "json_fields": {
-                    "event_type": "model_response",
-                    "model": target_model,
-                    "thoughts_preview": thoughts_content[:500]
-                    + ("..." if len(thoughts_content) > 500 else ""),
-                    "thoughts_length": len(thoughts_content),
-                    "response_preview": response_text[:500]
-                    + ("..." if len(response_text) > 500 else ""),
-                    "response_length": len(response_text),
-                    "thoughts_tokens": thoughts_tokens,
-                    "candidates_tokens": candidates_tokens,
-                }
-            },
+            extra={"json_fields": response_fields},
         )
 
     if total_tokens > 0:

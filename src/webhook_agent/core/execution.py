@@ -250,6 +250,7 @@ async def _execute_adk_runner(
             last_review_failed = bool(
                 results and results[-1].tool in review_submission_tools and not results[-1].success
             )
+            missing_review_output = not has_submitted_review and not emitted_texts
 
             if has_submitted_review:
                 logger.info(
@@ -260,7 +261,7 @@ async def _execute_adk_runner(
             else:
                 turn = 1
             while (
-                (not has_investigated or last_review_failed)
+                (not has_investigated or last_review_failed or missing_review_output)
                 and not has_submitted_review
                 and turn < max_investigation_turns
             ):
@@ -292,7 +293,7 @@ async def _execute_adk_runner(
                             )
                         ],
                     )
-                else:
+                elif not has_investigated:
                     logger.info(
                         "🔍 [Investigation Gate] Model attempted review on code changes without "
                         "using investigative tools (trace: %s). Enforcing multi-turn exploration turn %d/%d...",
@@ -312,6 +313,24 @@ async def _execute_adk_runner(
                             )
                         ],
                     )
+                else:
+                    logger.info(
+                        "📣 [Review Completion Gate] Model finished investigation without submitting a review tool call or visible output (trace: %s, turn %d/%d); requesting submission.",
+                        trace_id[-4:],
+                        turn,
+                        max_investigation_turns,
+                    )
+                    followup_directive = genai_types.Content(
+                        role="user",
+                        parts=[
+                            genai_types.Part.from_text(
+                                text=(
+                                    "Your previous turn produced no review submission tool call or visible review payload after investigation. "
+                                    "Call your formal review tool (`submit_initial_review`, `submit_sync_review`, or `review`) now with your complete review."
+                                )
+                            )
+                        ],
+                    )
                 await _run_single_turn(followup_directive)
                 has_investigated = any(r.tool in investigative_tools for r in results)
                 has_submitted_review = any(
@@ -322,6 +341,7 @@ async def _execute_adk_runner(
                     and results[-1].tool in review_submission_tools
                     and not results[-1].success
                 )
+                missing_review_output = not has_submitted_review and not emitted_texts
     except Exception as run_err:
         if "LlmCallsLimitExceededError" in type(run_err).__name__:
             logger.warning(

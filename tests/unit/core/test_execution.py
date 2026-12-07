@@ -2793,6 +2793,69 @@ async def test_execute_adk_runner_feeds_back_review_validation_error() -> None:
     assert any(r.tool == "review" and r.success for r in results)
 
 
+@pytest.mark.anyio
+async def test_execute_adk_runner_prompts_submission_when_thought_only_empty_turn() -> None:
+    """When a code audit investigates but emits thought-only empty output, prompt final submission."""
+    from google.genai import types as genai_types
+
+    calls = 0
+    received_directives: list[str] = []
+
+    class MockRunner:
+        async def run_async(self, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            new_msg = kwargs.get("new_message")
+            if new_msg and new_msg.parts:
+                received_directives.append(getattr(new_msg.parts[0], "text", "") or "")
+
+            if calls == 1:
+                fn_read = MagicMock()
+                fn_read.name = "read_file"
+                fn_read.response = "def ok(): pass"
+                yield MagicMock(
+                    usage_metadata=None,
+                    get_function_responses=lambda: [fn_read],
+                    content=None,
+                )
+                # Final step contains only thought=True text (emitted_texts stays empty).
+                yield MagicMock(
+                    usage_metadata=None,
+                    get_function_responses=list,
+                    content=MagicMock(
+                        parts=[MagicMock(text="Thinking through findings...", thought=True)]
+                    ),
+                )
+            elif calls == 2:
+                fn_rev = MagicMock()
+                fn_rev.name = "submit_sync_review"
+                fn_rev.response = {"result": "Submitted review"}
+                yield MagicMock(
+                    usage_metadata=None,
+                    get_function_responses=lambda: [fn_rev],
+                    content=None,
+                )
+
+    results: list[ActionResult] = []
+    emitted_texts: list[str] = []
+    user_msg = genai_types.Content(parts=[genai_types.Part.from_text(text="Audit PR")])
+
+    await _execute_adk_runner(
+        active_runner=MockRunner(),
+        user_id="user1",
+        session_id="sess-empty",
+        user_message=user_msg,
+        trace_id="tr-test-empty",
+        results=results,
+        emitted_texts=emitted_texts,
+        is_code_audit=True,
+    )
+
+    assert calls == 2
+    assert "no review submission tool call or visible review payload" in received_directives[1]
+    assert any(r.tool == "submit_sync_review" and r.success for r in results)
+
+
 def test_switch_model_rebuilds_workflow_and_app_nodes(monkeypatch: pytest.MonkeyPatch) -> None:
     """_switch_model must rebuild Workflow, App, and Runner so ADK graph nodes use the new model."""
     import asyncio
