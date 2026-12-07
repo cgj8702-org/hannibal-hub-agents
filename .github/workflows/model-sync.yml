@@ -1,0 +1,77 @@
+name: Model Sync
+
+on:
+  schedule:
+    # Daily at 08:15 UTC (~3:15 AM EST / 4:15 AM EDT), staggered 15m after hannibal-hub
+    - cron: "15 8 * * *"
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  model-sync:
+    name: Sync Gemini Models
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Preflight rolling PR branch
+        id: preflight
+        run: python3 .github/scripts/model_sync_pr.py --preflight
+
+      - name: Install uv
+        if: steps.preflight.outputs.should_run == 'true'
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.1"
+          enable-cache: true
+
+      - name: Set up Python
+        if: steps.preflight.outputs.should_run == 'true'
+        run: uv python install 3.13
+
+      - name: Install dependencies
+        if: steps.preflight.outputs.should_run == 'true'
+        run: uv sync --frozen
+
+      - name: Auth to GCP
+        if: steps.preflight.outputs.should_run == 'true'
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: projects/1023782330414/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider
+          service_account: webhook-agent-sa@cgj8702-webhook-agent.iam.gserviceaccount.com
+
+      - name: Set up Cloud SDK
+        if: steps.preflight.outputs.should_run == 'true'
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Run model sync pipeline
+        if: steps.preflight.outputs.should_run == 'true'
+        run: |
+          set -euo pipefail
+          free_val="$(gcloud secrets versions access latest --secret WEBHOOK_FREE_KEY --project cgj8702-webhook-agent --quiet)"
+          paid_val="$(gcloud secrets versions access latest --secret WEBHOOK_PAID_KEY --project cgj8702-webhook-agent --quiet)"
+          echo "::add-mask::${free_val}"
+          echo "::add-mask::${paid_val}"
+          export WEBHOOK_FREE_KEY="${free_val}"
+          export WEBHOOK_PAID_KEY="${paid_val}"
+          uv run python dev/model_sync.py pipeline
+
+      - name: Open or update rolling sync PR
+        if: steps.preflight.outputs.should_run == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+        run: python3 .github/scripts/model_sync_pr.py --publish

@@ -117,6 +117,18 @@ def is_eligible_registry_model(model_entry: dict[str, Any]) -> bool:
     return not any(kw in search_corpus for kw in excluded_keywords)
 
 
+def _should_include_tier(tier: str, tier_limits: dict[str, Any] | None) -> bool:
+    """Match rate_limit_parser accessibility: exclude tiers whose parsed quota is 0 RPM and 0 RPD."""
+    if not isinstance(tier_limits, dict):
+        return True
+    tier_data = tier_limits.get(tier)
+    if not isinstance(tier_data, dict):
+        return True
+    rpm = tier_data.get("rpm", 0)
+    rpd = tier_data.get("rpd", 0.0)
+    return not (rpm == 0 and rpd == 0)
+
+
 async def fetch_model_registry() -> bool:
     """Fetches the latest model list from the Google Generative AI API across free and paid project keys.
 
@@ -153,6 +165,7 @@ async def fetch_model_registry() -> bool:
         except Exception as e:
             LOGGER.warning(f"Failed to read existing rate limits: {e}")
 
+    succeeded_tiers: set[str] = set()
     for tier, api_key in keys_to_poll.items():
         LOGGER.info(f"Polling Gemini models using WEBHOOK_{tier.upper()}_KEY...")
         try:
@@ -176,10 +189,23 @@ async def fetch_model_registry() -> bool:
                     if name in existing_limits:
                         entry["rate_limits"] = existing_limits[name]
                     models_by_name[name] = entry
-                if tier not in models_by_name[name]["accessible_tiers"]:
+                if (
+                    _should_include_tier(tier, existing_limits.get(name))
+                    and tier not in models_by_name[name]["accessible_tiers"]
+                ):
                     models_by_name[name]["accessible_tiers"].append(tier)
+            succeeded_tiers.add(tier)
         except Exception as e:
             LOGGER.error(f"Error listing models for tier '{tier}': {e}")
+
+    if len(succeeded_tiers) != len(keys_to_poll) or not models_by_name:
+        LOGGER.error(
+            "Model discovery incomplete (%d/%d tier(s) succeeded, %d model(s)); skipping write.",
+            len(succeeded_tiers),
+            len(keys_to_poll),
+            len(models_by_name),
+        )
+        return False
 
     try:
         from dev.rate_limit_parser import sort_models_by_tpm
@@ -213,7 +239,7 @@ async def fetch_model_registry() -> bool:
     target_dir = os.path.dirname(TARGET_REGISTRY)
     os.makedirs(target_dir, exist_ok=True)
 
-    # Compare with existing file to avoid noisy writes
+    # Compare with existing file (and mirror) to avoid noisy writes
     if os.path.exists(TARGET_REGISTRY):
         try:
 
@@ -224,6 +250,23 @@ async def fetch_model_registry() -> bool:
             contents = await asyncio.to_thread(_read_file, TARGET_REGISTRY)
             existing = json.loads(contents)
             if existing.get("models") == models:
+                if TARGET_REGISTRY != MIRROR_REGISTRY:
+                    mirror_text = ""
+                    if os.path.exists(MIRROR_REGISTRY):
+                        mirror_text = await asyncio.to_thread(_read_file, MIRROR_REGISTRY)
+                    if mirror_text != contents:
+                        mirror_dir = os.path.dirname(MIRROR_REGISTRY)
+                        os.makedirs(mirror_dir, exist_ok=True)
+                        import tempfile
+
+                        with tempfile.NamedTemporaryFile(
+                            "w", dir=mirror_dir, delete=False, encoding="utf-8"
+                        ) as tf:
+                            tf.write(contents)
+                            tf.flush()
+                            os.fsync(tf.fileno())
+                            os.replace(tf.name, MIRROR_REGISTRY)
+                        LOGGER.info(f"Repaired registry mirror -> {MIRROR_REGISTRY}")
                 LOGGER.info("Model registry already up-to-date. Skipping write.")
                 return True
         except (FileNotFoundError, json.JSONDecodeError, OSError) as e:
@@ -261,11 +304,14 @@ async def fetch_model_registry() -> bool:
         return False
 
 
-async def run_pipeline():
+async def run_pipeline() -> bool:
     LOGGER.info("Starting agents model sync pipeline")
     # Step 1: Fetch Gemini models from API
     LOGGER.info("Step 1: Synchronizing Gemini models from API...")
-    await fetch_model_registry()
+    registry_ok = await fetch_model_registry()
+    if not registry_ok:
+        LOGGER.error("Aborting agents model sync pipeline because model discovery failed.")
+        return False
 
     # Step 2: Auto-discover and parse Rate Limit PDFs
     LOGGER.info("Step 2: Ingesting vendor Rate Limit PDFs...")
@@ -280,6 +326,7 @@ async def run_pipeline():
         LOGGER.warning(f"Rate limit PDF auto-parse failed or skipped: {e}")
 
     LOGGER.info("Agents model sync pipeline complete.")
+    return True
 
 
 def main():
@@ -295,7 +342,8 @@ def main():
 
     args = parser.parse_args()
     if args.cmd == "fetch":
-        asyncio.run(fetch_model_registry())
+        if not asyncio.run(fetch_model_registry()):
+            raise SystemExit(1)
     elif args.cmd == "parse":
         try:
             from dev.rate_limit_parser import main as parse_rate_limits
@@ -304,7 +352,8 @@ def main():
 
         parse_rate_limits([])
     elif args.cmd == "pipeline":
-        asyncio.run(run_pipeline())
+        if not asyncio.run(run_pipeline()):
+            raise SystemExit(1)
     else:
         parser.print_help()
 

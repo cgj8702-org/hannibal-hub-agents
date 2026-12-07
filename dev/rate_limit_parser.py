@@ -8,11 +8,12 @@ and injects zero synthetic fallbacks for missing models.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import logging
 import os
 import re
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -303,6 +304,19 @@ def sort_models_by_tpm(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(models, key=_sort_key)
 
 
+def _write_if_changed(path: Path, text: str) -> bool:
+    """Write UTF-8 text only when missing or content differs."""
+    if path.exists():
+        try:
+            if path.read_text(encoding="utf-8") == text:
+                return False
+        except OSError:
+            pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return True
+
+
 def _tier_tpm_sort_key(item: tuple[str, dict[str, Any]]) -> tuple[float, float, float, str]:
     name, limits = item
     tpm = parse_scaled_value(limits.get("TPM", "-"))
@@ -366,13 +380,17 @@ def main(args_list: list[str] | None = None) -> None:
 
     if sorted_free:
         free_file = data_dir / "free_tier_rate_limits.json"
-        free_file.write_text(json.dumps(sorted_free, indent=2), encoding="utf-8")
-        logger.info("Saved %d free tier rate limits to %s", len(sorted_free), free_file)
+        if _write_if_changed(free_file, json.dumps(sorted_free, indent=2)):
+            logger.info("Saved %d free tier rate limits to %s", len(sorted_free), free_file)
+        else:
+            logger.info("%s is already up-to-date. Skipping write.", free_file)
 
     if sorted_paid:
         paid_file = data_dir / "paid_tier_rate_limits.json"
-        paid_file.write_text(json.dumps(sorted_paid, indent=2), encoding="utf-8")
-        logger.info("Saved %d paid tier rate limits to %s", len(sorted_paid), paid_file)
+        if _write_if_changed(paid_file, json.dumps(sorted_paid, indent=2)):
+            logger.info("Saved %d paid tier rate limits to %s", len(sorted_paid), paid_file)
+        else:
+            logger.info("%s is already up-to-date. Skipping write.", paid_file)
 
     # 2. Build dual-tier system registry (NO fallback injection for missing models)
     dual_tier_registry: dict[str, dict[str, Any]] = {}
@@ -407,6 +425,7 @@ def main(args_list: list[str] | None = None) -> None:
             logger.warning("Failed to load existing registry %s: %s", base_file, e)
 
     models_list = models_json.get("models", [])
+    before_models = copy.deepcopy(models_list)
     existing_model_ids = {m.get("name") for m in models_list if isinstance(m, dict)}
 
     # Update rate limits for existing models without injecting fallbacks
@@ -457,18 +476,24 @@ def main(args_list: list[str] | None = None) -> None:
     eligible_models = [m for m in models_list if is_eligible_registry_model(m)]
 
     # 4. Feature 3: Sorting the models in the final src file by TPM
-    models_json["models"] = sort_models_by_tpm(eligible_models)
+    sorted_models = sort_models_by_tpm(eligible_models)
 
-    # Write to primary target (src/**)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(models_json, indent=2), encoding="utf-8")
-    logger.info("Saved unified model registry to %s", output_path)
+    if sorted_models != before_models or not output_path.exists():
+        models_json["models"] = sorted_models
+        models_json["updated_at"] = datetime.now(tz=UTC).isoformat()
+        serialized_registry = json.dumps(models_json, indent=2)
+        _write_if_changed(output_path, serialized_registry)
+        logger.info("Saved unified model registry to %s", output_path)
+    else:
+        serialized_registry = output_path.read_text(encoding="utf-8")
+        logger.info("Unified model registry %s is already up-to-date. Skipping write.", output_path)
 
     # If output_path is src_registry_path, also keep root_registry_path in sync
     if output_path == src_registry_path and root_registry_path != src_registry_path:
-        root_registry_path.parent.mkdir(parents=True, exist_ok=True)
-        root_registry_path.write_text(json.dumps(models_json, indent=2), encoding="utf-8")
-        logger.info("Synced registry mirror to %s", root_registry_path)
+        if _write_if_changed(root_registry_path, serialized_registry):
+            logger.info("Synced registry mirror to %s", root_registry_path)
+        else:
+            logger.info("Registry mirror %s is already up-to-date.", root_registry_path)
 
 
 if __name__ == "__main__":
