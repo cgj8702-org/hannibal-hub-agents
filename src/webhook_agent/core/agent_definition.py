@@ -29,10 +29,6 @@ from webhook_agent.core.guardrails import GuardrailsPlugin, IterationBudgetPlugi
 from webhook_agent.core.loop_helpers import (
     get_shared_genai_client,
 )
-from webhook_agent.core.plugins import (
-    ToolOutputPruningPlugin,
-    WebhookHistoryPruningPlugin,
-)
 from webhook_agent.core.policy import build_thinking_config
 from webhook_agent.core.prompts import (
     AUDITOR_CONTEXT_INSTRUCTION,
@@ -53,6 +49,7 @@ from webhook_agent.core.session_service import BoundedSessionService
 from webhook_agent.github.bot_identity import _is_bot_event
 from webhook_agent.models.model_chain import (
     _DEPLETED_MODEL_REGISTRY,
+    _is_non_retryable_client_error,
     get_active_model,
     get_model_chain,
     is_gemini_3_plus,
@@ -124,13 +121,6 @@ def _build_app_plugins() -> list[Any]:
     return [
         IterationBudgetPlugin(max_turns=20, max_tool_calls=25),
         GuardrailsPlugin(failure_threshold=6, no_progress_window=4),
-        WebhookHistoryPruningPlugin(max_events=24, compact_threshold_chars=200_000),
-        ToolOutputPruningPlugin(
-            protect_recent_turns=10,
-            min_part_tokens=1500,
-            min_reclaim_tokens=8000,
-            min_total_context_tokens=120_000,
-        ),
         PromptSanitizerPlugin(),
     ]
 
@@ -273,6 +263,14 @@ class WebhookAgent:
         estimated_tokens: int | None = None,
     ) -> str | None:
         """Rotate API key on quota exhaustion if possible, else cascade to the next model."""
+        if error is not None and _is_non_retryable_client_error(error):
+            logger.warning(
+                "Aborting model failover cleanly without depleting %s after non-retryable client error: %s",
+                self._current_model_name,
+                error,
+            )
+            return None
+
         if error is not None and _is_quota_exceeded_error(error) and self.rotate_api_key():
             logger.info(
                 "🔄 Rotated active API key for model %s; skipping global model depletion",

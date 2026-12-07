@@ -31,8 +31,22 @@ def _safe_doc_id(repo: str, pr_number: int, head_sha: str) -> str:
     return f"{safe_repo}__{pr_number}__{head_sha}"
 
 
+def _parse_safe_doc_id(doc_id: str) -> tuple[str, int, str] | None:
+    """Recover ``(repo, pr_number, head_sha)`` from a canonical checkpoint document ID."""
+    if not isinstance(doc_id, str) or "__" not in doc_id:
+        return None
+    parts = doc_id.rsplit("__", 2)
+    if len(parts) != 3:
+        return None
+    safe_repo, pr_str, head_sha = parts
+    if not safe_repo or not pr_str.isdigit() or not head_sha:
+        return None
+    return (safe_repo.replace("__", "/"), int(pr_str), head_sha)
+
+
 MAX_CHECKPOINT_DIFF_BYTES = 400 * 1024  # 400 KiB max for PR diff
 MAX_CHECKPOINT_DOSSIER_BYTES = 500 * 1024  # 500 KiB max for precompiled dossier
+MAX_CHECKPOINT_REVIEWS_BYTES = 100 * 1024  # 100 KiB max for prior bot reviews / inline context
 DEFAULT_MAX_LOCAL_CACHE_ENTRIES = 256
 
 
@@ -249,6 +263,31 @@ class ReviewCheckpointManager:
                         data.get("resume_after"), fallback_ts=data.get("resume_after_ts")
                     )
                     if res_after is None or now >= res_after:
+                        if (
+                            not data.get("repo")
+                            or not data.get("pr_number")
+                            or not data.get("head_sha")
+                        ):
+                            raw_doc_id = getattr(doc, "id", None)
+                            parsed = (
+                                _parse_safe_doc_id(raw_doc_id)
+                                if isinstance(raw_doc_id, str)
+                                else None
+                            )
+                            if parsed is not None:
+                                data.setdefault("repo", parsed[0])
+                                data.setdefault("pr_number", parsed[1])
+                                data.setdefault("head_sha", parsed[2])
+                        if (
+                            not data.get("repo")
+                            or not data.get("pr_number")
+                            or not data.get("head_sha")
+                        ):
+                            logger.warning(
+                                "Skipping malformed resumable checkpoint without repo/pr_number/head_sha: %s",
+                                getattr(doc, "id", "<unknown>"),
+                            )
+                            continue
                         resumable_docs.append(data)
                 return resumable_docs
             except Exception as exc:
@@ -284,6 +323,13 @@ class ReviewCheckpointManager:
         comment_body: str | None = None,
         installation_id: int | str | None = None,
         resume_after: datetime.datetime | None = None,
+        base_sha: str = "",
+        previous_bot_reviews: str = "",
+        review_round_number: int | None = None,
+        prior_reviews_had_request_changes: bool = False,
+        prior_reviews_had_findings: bool = False,
+        prior_actionable_findings: list[dict[str, Any]] | None = None,
+        inline_code_context: str = "",
     ) -> bool:
         """Save or update a checkpoint with fresh 14-day sliding TTL and payload size guards."""
         doc_id = _safe_doc_id(repo, pr_number, head_sha)
@@ -297,6 +343,12 @@ class ReviewCheckpointManager:
             precompiled_dossier, MAX_CHECKPOINT_DOSSIER_BYTES, "Precompiled dossier"
         )
         safe_diff = _guard_payload_size(pr_diff, MAX_CHECKPOINT_DIFF_BYTES, "PR diff")
+        safe_reviews = _guard_payload_size(
+            previous_bot_reviews, MAX_CHECKPOINT_REVIEWS_BYTES, "Previous bot reviews"
+        )
+        safe_inline_context = _guard_payload_size(
+            inline_code_context, MAX_CHECKPOINT_REVIEWS_BYTES, "Inline code context"
+        )
 
         # Never downgrade status: preserve existing completed or rate_limited status
         with self._lock:
@@ -328,6 +380,20 @@ class ReviewCheckpointManager:
         }
         if normalized_resume_after is not None:
             payload["resume_after"] = normalized_resume_after
+        if base_sha:
+            payload["base_sha"] = base_sha
+        if safe_reviews:
+            payload["previous_bot_reviews"] = safe_reviews
+        if review_round_number is not None:
+            payload["review_round_number"] = review_round_number
+        if prior_reviews_had_request_changes:
+            payload["prior_reviews_had_request_changes"] = True
+        if prior_reviews_had_findings:
+            payload["prior_reviews_had_findings"] = True
+        if prior_actionable_findings:
+            payload["prior_actionable_findings"] = list(prior_actionable_findings[:50])
+        if safe_inline_context:
+            payload["inline_code_context"] = safe_inline_context
 
         # Update bounded local cache
         with self._lock:
@@ -434,6 +500,9 @@ class ReviewCheckpointManager:
                 )
                 db.collection(self.collection_name).document(doc_id).set(
                     {
+                        "repo": repo,
+                        "pr_number": pr_number,
+                        "head_sha": head_sha,
                         "status": "rate_limited",
                         "last_error": error_message,
                         "updated_at": timestamp_val,
@@ -458,21 +527,34 @@ class ReviewCheckpointManager:
                 return False
         return True
 
-    def mark_completed(self, repo: str, pr_number: int, head_sha: str) -> bool:
-        """Mark review as successfully completed for this commit SHA."""
+    def _set_terminal_status(
+        self,
+        repo: str,
+        pr_number: int,
+        head_sha: str,
+        *,
+        status: str,
+        error_message: str | None = None,
+    ) -> bool:
+        """Persist a terminal checkpoint status (``completed`` or ``failed``) across cache and Firestore."""
         doc_id = _safe_doc_id(repo, pr_number, head_sha)
         now = datetime.datetime.now(datetime.UTC)
         now_ts = now.timestamp()
         expire_at = now + datetime.timedelta(days=self.sliding_ttl_days)
         with self._lock:
-            entry = dict(self._local_cache.get(doc_id) or {})
+            existing = self._local_cache.get(doc_id)
+            if existing and existing.get("status") == "completed" and status != "completed":
+                return True
+            entry = dict(existing or {})
             if not entry:
                 entry = {
                     "repo": repo,
                     "pr_number": pr_number,
                     "head_sha": head_sha,
                 }
-            entry["status"] = "completed"
+            entry["status"] = status
+            if error_message is not None:
+                entry["last_error"] = error_message
             entry["expire_at"] = expire_at
             entry["expire_at_ts"] = expire_at.timestamp()
             self._upsert_local_cache_locked(doc_id, entry, now_ts)
@@ -485,23 +567,47 @@ class ReviewCheckpointManager:
                     if (_HAS_FIRESTORE and firestore is not None)
                     else now.isoformat()
                 )
+                doc_payload: dict[str, Any] = {
+                    "repo": repo,
+                    "pr_number": pr_number,
+                    "head_sha": head_sha,
+                    "status": status,
+                    "updated_at": timestamp_val,
+                }
+                if error_message is not None:
+                    doc_payload["last_error"] = error_message
                 db.collection(self.collection_name).document(doc_id).set(
-                    {
-                        "status": "completed",
-                        "updated_at": timestamp_val,
-                    },
+                    doc_payload,
                     merge=True,
                 )
-                logger.info("✅ Checkpoint marked completed for %s", doc_id)
+                if status == "completed":
+                    logger.info("✅ Checkpoint marked completed for %s", doc_id)
+                else:
+                    logger.info("🛑 Checkpoint marked %s for %s", status, doc_id)
                 return True
             except Exception as exc:
                 logger.warning(
-                    "Checkpoint %s Firestore mark_completed failed: %s",
+                    "Checkpoint %s Firestore mark_%s failed: %s",
                     doc_id,
+                    status,
                     exc,
                 )
                 return False
         return True
+
+    def mark_completed(self, repo: str, pr_number: int, head_sha: str) -> bool:
+        """Mark review as successfully completed for this commit SHA."""
+        return self._set_terminal_status(repo, pr_number, head_sha, status="completed")
+
+    def mark_failed(self, repo: str, pr_number: int, head_sha: str, error_message: str) -> bool:
+        """Mark a checkpoint permanently failed so resume sweeps stop retrying it every 60s."""
+        return self._set_terminal_status(
+            repo,
+            pr_number,
+            head_sha,
+            status="failed",
+            error_message=error_message,
+        )
 
 
 review_checkpoint_manager = ReviewCheckpointManager()
@@ -524,6 +630,28 @@ def build_resume_payload(checkpoint: dict[str, Any]) -> dict[str, Any]:
         f"resume-{delivery_id}-{attempt_tag}-{time.time_ns()}-{uuid.uuid4().hex[:6]}"
     )
 
+    raw_payload: dict[str, Any] = {
+        "pull_request": {
+            "number": pr_number,
+            "head": {"sha": head_sha},
+        },
+        "comment": {"body": comment_body} if comment_body else {},
+        "pr_diff": str(checkpoint.get("pr_diff") or ""),
+        "diff_sha": str(checkpoint.get("diff_sha") or ""),
+    }
+    for optional_key in (
+        "base_sha",
+        "previous_bot_reviews",
+        "review_round_number",
+        "prior_reviews_had_request_changes",
+        "prior_reviews_had_findings",
+        "prior_actionable_findings",
+        "inline_code_context",
+    ):
+        val = checkpoint.get(optional_key)
+        if val not in (None, "", [], False):
+            raw_payload[optional_key] = val
+
     return {
         "canonical": canonical,
         "delivery_id": resume_delivery_id,
@@ -533,15 +661,7 @@ def build_resume_payload(checkpoint: dict[str, Any]) -> dict[str, Any]:
         "installation_id": installation_id,
         "installation": {"id": installation_id},
         "repository": {"full_name": repo},
-        "raw_payload": {
-            "pull_request": {
-                "number": pr_number,
-                "head": {"sha": head_sha},
-            },
-            "comment": {"body": comment_body} if comment_body else {},
-            "pr_diff": str(checkpoint.get("pr_diff") or ""),
-            "diff_sha": str(checkpoint.get("diff_sha") or ""),
-        },
+        "raw_payload": raw_payload,
         "precompiled_dossier": str(checkpoint.get("precompiled_dossier") or ""),
         "changed_files": list(checkpoint.get("changed_files") or []),
         "resumed_checkpoint": checkpoint,

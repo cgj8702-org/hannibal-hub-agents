@@ -65,6 +65,20 @@ def _is_transient_github_or_network_error(exc: Exception) -> bool:
     return isinstance(exc, (TimeoutError, ConnectionError, OSError, httpx.TransportError))
 
 
+def _complete_resumed_checkpoint(
+    delivery_id: str,
+    repo_name: str,
+    pr_number: int | None,
+    head_sha: str,
+) -> None:
+    """Close out a resumed checkpoint that cannot execute again (closed, superseded, or reviewed)."""
+    if not str(delivery_id).startswith("resume-") or pr_number is None or not head_sha:
+        return
+    from webhook_agent.state.review_checkpoint import review_checkpoint_manager
+
+    review_checkpoint_manager.mark_completed(repo_name, pr_number, head_sha)
+
+
 class Tier1Status(Enum):
     """Result status of Tier 1 deterministic programmatic handling."""
 
@@ -201,6 +215,7 @@ def handle_tier_1_programmatic(
     )
     pr_number = (raw.get("pull_request") or {}).get("number") or issue_data.get("number")
 
+    head_sha = (pr_data.get("head") or {}).get("sha", "") if isinstance(pr_data, dict) else ""
     pr_num_int: int | None = None
     has_slash_override = False
     if is_pr_event and pr_number is not None:
@@ -259,9 +274,8 @@ def handle_tier_1_programmatic(
                 repo_name,
                 pr_number,
             )
+            _complete_resumed_checkpoint(delivery_id, repo_name, pr_num_int, head_sha)
             return Tier1Status.TERMINAL
-
-    head_sha = (pr_data.get("head") or {}).get("sha", "") if isinstance(pr_data, dict) else ""
 
     # Automatic PR reviews gate: skip automatic reviews on PR lifecycle events unless enabled.
     # A slash-command override (``/review``) bypasses this gate entirely.
@@ -329,6 +343,7 @@ def handle_tier_1_programmatic(
                     pr_number,
                     live_state,
                 )
+                _complete_resumed_checkpoint(delivery_id, repo_name, pr_num_int, head_sha)
                 return Tier1Status.TERMINAL
             live_head_sha = getattr(getattr(live_pr, "head", None), "sha", None)
             if isinstance(live_head_sha, str) and live_head_sha and live_head_sha != head_sha:
@@ -339,15 +354,17 @@ def handle_tier_1_programmatic(
                     head_sha[:7],
                     live_head_sha[:7],
                 )
+                _complete_resumed_checkpoint(delivery_id, repo_name, pr_num_int, head_sha)
                 return Tier1Status.TERMINAL
             already_reviewed, _ = last_bot_review_sha(live_pr, head_sha)
-            if already_reviewed:
+            if already_reviewed and not has_slash_override:
                 logger.info(
                     "Skipping duplicate bot review for %s#%s at head %s (already reviewed)",
                     repo_name,
                     pr_number,
                     head_sha[:7],
                 )
+                _complete_resumed_checkpoint(delivery_id, repo_name, pr_num_int, head_sha)
                 return Tier1Status.TERMINAL
         except Exception as live_err:
             if _is_transient_github_or_network_error(live_err):

@@ -556,3 +556,123 @@ def test_build_resume_payload_preserves_canonical_event_installation_and_unique_
     p_rr = build_resume_payload(cp_rr)
     assert p_rr["event_name"] == "pull_request"
     assert p_rr["action"] == "review_requested"
+
+
+def test_list_resumable_backfills_identity_from_doc_id_and_skips_malformed():
+    """Firestore rate_limited docs missing repo/pr_number/head_sha recover them from doc.id."""
+    from webhook_agent.state.review_checkpoint import build_resume_payload
+
+    mgr = ReviewCheckpointManager(collection_name="test_checkpoints", sliding_ttl_days=14)
+    mock_db = MagicMock()
+    mgr._db = mock_db
+    mgr._initialized = True
+
+    now = datetime.datetime.now(datetime.UTC)
+    partial_doc = MagicMock()
+    partial_doc.id = "cgj8702-org__STExtension__12__a6dbd79a1b9e9b4066ec14ff6fac158a40dec2cc"
+    partial_doc.to_dict.return_value = {
+        "status": "rate_limited",
+        "last_error": "All candidate models depleted",
+        "resume_after": now - datetime.timedelta(seconds=30),
+        "expire_at": now + datetime.timedelta(days=14),
+    }
+
+    bad_doc = MagicMock()
+    bad_doc.id = "corrupt-doc-id"
+    bad_doc.to_dict.return_value = {
+        "status": "rate_limited",
+        "resume_after": now - datetime.timedelta(seconds=30),
+        "expire_at": now + datetime.timedelta(days=14),
+    }
+
+    mock_db.collection.return_value.where.return_value.stream.return_value = [
+        partial_doc,
+        bad_doc,
+    ]
+
+    resumable = mgr.list_resumable()
+    assert len(resumable) == 1
+    assert resumable[0]["repo"] == "cgj8702-org/STExtension"
+    assert resumable[0]["pr_number"] == 12
+    assert resumable[0]["head_sha"] == "a6dbd79a1b9e9b4066ec14ff6fac158a40dec2cc"
+
+    payload = build_resume_payload(resumable[0])
+    assert payload["repository"]["full_name"] == "cgj8702-org/STExtension"
+    assert payload["raw_payload"]["pull_request"]["number"] == 12
+    assert payload["raw_payload"]["pull_request"]["head"]["sha"] == (
+        "a6dbd79a1b9e9b4066ec14ff6fac158a40dec2cc"
+    )
+
+
+def test_mark_rate_limited_and_completed_persist_identity_fields_to_firestore():
+    """mark_rate_limited and mark_completed always include repo, pr_number, and head_sha."""
+    mgr = ReviewCheckpointManager(collection_name="test_checkpoints", sliding_ttl_days=14)
+    mock_db = MagicMock()
+    doc_ref = mock_db.collection.return_value.document.return_value
+    doc_ref.get.return_value = MagicMock(exists=False)
+    mgr._db = mock_db
+    mgr._initialized = True
+
+    mgr.mark_rate_limited("owner/repo", 77, "sha77", "All candidate models depleted")
+    rl_payload = doc_ref.set.call_args[0][0]
+    assert rl_payload["repo"] == "owner/repo"
+    assert rl_payload["pr_number"] == 77
+    assert rl_payload["head_sha"] == "sha77"
+    assert rl_payload["status"] == "rate_limited"
+
+    doc_ref.set.reset_mock()
+    mgr.mark_completed("owner/repo", 77, "sha77")
+    comp_payload = doc_ref.set.call_args[0][0]
+    assert comp_payload["repo"] == "owner/repo"
+    assert comp_payload["pr_number"] == 77
+    assert comp_payload["head_sha"] == "sha77"
+    assert comp_payload["status"] == "completed"
+
+
+def test_mark_failed_stops_resumable_loop_and_never_downgrades_completed():
+    """mark_failed marks status=failed (excluded from list_resumable) without downgrading completed."""
+    mgr = ReviewCheckpointManager(collection_name="test_checkpoints", sliding_ttl_days=14)
+    mock_db = MagicMock()
+    doc_ref = mock_db.collection.return_value.document.return_value
+    doc_ref.get.return_value = MagicMock(exists=False)
+    mgr._db = mock_db
+    mgr._initialized = True
+
+    mgr.save_checkpoint(
+        repo="owner/repo",
+        pr_number=88,
+        head_sha="sha88",
+        canonical="pull_request.synchronize",
+        base_sha="base88",
+        previous_bot_reviews="Prior review body",
+        review_round_number=2,
+        prior_reviews_had_request_changes=True,
+        prior_reviews_had_findings=True,
+        prior_actionable_findings=[{"description": "Fix bug"}],
+        inline_code_context="File: app.py (Line 10)",
+    )
+    from webhook_agent.state.review_checkpoint import build_resume_payload
+
+    cp = mgr.get_checkpoint("owner/repo", 88, "sha88")
+    assert cp is not None
+    resumed = build_resume_payload(cp)
+    assert resumed["raw_payload"]["base_sha"] == "base88"
+    assert resumed["raw_payload"]["previous_bot_reviews"] == "Prior review body"
+    assert resumed["raw_payload"]["review_round_number"] == 2
+    assert resumed["raw_payload"]["prior_reviews_had_request_changes"] is True
+    assert resumed["raw_payload"]["prior_actionable_findings"] == [{"description": "Fix bug"}]
+    assert resumed["raw_payload"]["inline_code_context"] == "File: app.py (Line 10)"
+
+    mgr.mark_rate_limited("owner/repo", 88, "sha88", "429", retry_after_seconds=0.1)
+    assert mgr.mark_failed("owner/repo", 88, "sha88", "Non-transient failure") is True
+    failed_cp = mgr._local_cache[_safe_doc_id("owner/repo", 88, "sha88")]
+    assert failed_cp["status"] == "failed"
+    assert failed_cp["last_error"] == "Non-transient failure"
+    assert mgr.list_resumable() == []
+
+    # Completed status must never be downgraded to failed
+    mgr.mark_completed("owner/repo", 88, "sha88")
+    doc_ref.set.reset_mock()
+    mgr.mark_failed("owner/repo", 88, "sha88", "Late failure")
+    assert mgr._local_cache[_safe_doc_id("owner/repo", 88, "sha88")]["status"] == "completed"
+    doc_ref.set.assert_not_called()

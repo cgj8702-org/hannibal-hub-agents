@@ -14,6 +14,7 @@ import contextlib
 import inspect
 import logging
 import os
+import re
 from typing import Any
 
 from google.adk.agents.callback_context import CallbackContext
@@ -505,25 +506,31 @@ async def after_model_callback(
     if _is_model_thoughts_logging_enabled():
         thoughts_content = _extract_thoughts_from_response(llm_response)
         response_text = _extract_response_text(llm_response)
+        finish_reason = getattr(llm_response, "finish_reason", None)
+        error_code = getattr(llm_response, "error_code", None)
+        response_fields: dict[str, Any] = {
+            "event_type": "model_response",
+            "model": target_model,
+            "thoughts_preview": thoughts_content[:500]
+            + ("..." if len(thoughts_content) > 500 else ""),
+            "thoughts_length": len(thoughts_content),
+            "response_preview": response_text[:500] + ("..." if len(response_text) > 500 else ""),
+            "response_length": len(response_text),
+            "thoughts_tokens": thoughts_tokens,
+            "candidates_tokens": candidates_tokens,
+        }
+        if finish_reason is not None:
+            response_fields["finish_reason"] = str(finish_reason)
+        if error_code is not None:
+            response_fields["error_code"] = str(error_code)
         logger.debug(
-            "🧠 [Model Response] model=%s, thoughts_length=%d, response_length=%d",
+            "🧠 [Model Response] model=%s, thoughts_length=%d, response_length=%d, finish_reason=%s, error_code=%s",
             target_model,
             len(thoughts_content),
             len(response_text),
-            extra={
-                "json_fields": {
-                    "event_type": "model_response",
-                    "model": target_model,
-                    "thoughts_preview": thoughts_content[:500]
-                    + ("..." if len(thoughts_content) > 500 else ""),
-                    "thoughts_length": len(thoughts_content),
-                    "response_preview": response_text[:500]
-                    + ("..." if len(response_text) > 500 else ""),
-                    "response_length": len(response_text),
-                    "thoughts_tokens": thoughts_tokens,
-                    "candidates_tokens": candidates_tokens,
-                }
-            },
+            finish_reason,
+            error_code,
+            extra={"json_fields": response_fields},
         )
 
     if total_tokens > 0:
@@ -610,15 +617,25 @@ async def after_model_callback(
     return None
 
 
-_SENSITIVE_ARG_SUBSTRINGS = ("token", "key", "secret", "password", "auth", "credential")
+_SENSITIVE_ARG_SUBSTRINGS = ("token", "secret", "password", "auth", "credential")
+_SENSITIVE_KEY_EXACT = frozenset({"key", "apikey", "accesskey", "privatekey", "secretkey"})
+
+
+def _is_sensitive_arg_name(name: str) -> bool:
+    """Return True when a parameter name represents credentials rather than words like 'keyword'."""
+    k_lower = name.lower()
+    if any(sens in k_lower for sens in _SENSITIVE_ARG_SUBSTRINGS):
+        return True
+    camel_split = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()
+    segments = [seg for seg in re.split(r"[_\-\s]+", camel_split) if seg]
+    return "key" in segments or k_lower.replace("_", "").replace("-", "") in _SENSITIVE_KEY_EXACT
 
 
 def _format_tool_args_for_logging(args: dict[str, Any], max_val_len: int = 120) -> dict[str, Any]:
     """Format tool argument key-value pairs safely for operational logging."""
     formatted: dict[str, Any] = {}
     for k, v in args.items():
-        k_lower = k.lower()
-        if any(sens in k_lower for sens in _SENSITIVE_ARG_SUBSTRINGS):
+        if _is_sensitive_arg_name(k):
             formatted[k] = "[REDACTED]"
             continue
 

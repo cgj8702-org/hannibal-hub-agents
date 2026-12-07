@@ -9,6 +9,7 @@ import logging
 import os
 from typing import Any
 
+from google.genai.errors import ClientError as GenAIClientError
 from google.genai.errors import ServerError as GenAIServerError
 
 from webhook_agent.models.depleted_registry import (
@@ -27,6 +28,8 @@ logger = logging.getLogger("webhook_agent.models.model_chain")
 __all__ = [
     "_DEPLETED_MODEL_REGISTRY",
     "DepletedModelRegistry",
+    "_is_non_retryable_client_error",
+    "_is_transient_error",
     "get_active_model",
     "get_model_chain",
     "get_review_model_chain",
@@ -337,18 +340,61 @@ def _count_tokens_exact(text: str, model: str | None = None) -> int:
     return max(1, len(text) // 4)
 
 
+_NON_RETRYABLE_CLIENT_MSG_MARKERS: tuple[str, ...] = (
+    "spend cap",
+    "permission_denied",
+    "api_key_invalid",
+    "api key not valid",
+)
+
+
+def _is_non_retryable_client_error(error: BaseException) -> bool:
+    """Return True for 4xx client/billing/permission errors that must not trigger failover or depletion."""
+    curr: BaseException | None = error
+    visited: set[int] = set()
+    while curr is not None and id(curr) not in visited:
+        visited.add(id(curr))
+        err_type = type(curr).__name__.lower()
+        code = getattr(curr, "code", None)
+        if not isinstance(code, int):
+            code = getattr(curr, "status_code", None)
+        if isinstance(curr, GenAIClientError) or "clienterror" in err_type:
+            if isinstance(code, int) and 400 <= code < 500 and code not in (408, 429):
+                return True
+        elif (
+            isinstance(curr, GenAIServerError)
+            and isinstance(code, int)
+            and 400 <= code < 500
+            and code not in (408, 429)
+        ):
+            return True
+
+        err_str = str(curr).lower()
+        if any(marker in err_str for marker in _NON_RETRYABLE_CLIENT_MSG_MARKERS):
+            return True
+        curr = getattr(curr, "__cause__", None) or getattr(curr, "__context__", None)
+    return False
+
+
 def _is_transient_error(error: Exception) -> bool:
     """Check if an error is transient and should be retried.
 
     Transient errors include server unavailability (503), rate limiting (429),
     RESOURCE_EXHAUSTED errors, TPM/quota limit fast-fails, per-call timeouts,
-    and other temporary issues.
+    and other temporary issues. Non-retryable 4xx client/billing errors (such
+    as 400 BAD_REQUEST or 403 PERMISSION_DENIED / spend cap) return False.
     """
+    if _is_non_retryable_client_error(error):
+        return False
     if isinstance(error, TimeoutError):
         return True
     if isinstance(error, GenAIServerError):
         error_code = getattr(error, "code", None)
         return error_code in (503, 500, 429, 502, 504)
+    if isinstance(error, GenAIClientError):
+        client_code = getattr(error, "code", None)
+        if isinstance(client_code, int):
+            return client_code in (429, 408)
     err_str = str(error).lower()
     err_type = type(error).__name__.lower()
     return (
@@ -361,7 +407,6 @@ def _is_transient_error(error: Exception) -> bool:
         or "tpm limit" in err_str
         or "quota" in err_str
         or "rate limit" in err_str
-        or "clienterror" in err_type
         or "servererror" in err_type
         or "ratelimitexceedederror" in err_type
     )

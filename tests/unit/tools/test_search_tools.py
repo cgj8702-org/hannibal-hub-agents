@@ -262,3 +262,26 @@ def test_run_pytest_executes_targeted_tests_and_enforces_sandbox_guards(monkeypa
                 assert "disabled" in res_disabled
 
     asyncio.run(_run())
+
+
+def test_run_pytest_forces_free_tier_env_in_subprocess() -> None:
+    """run_pytest passes WEBHOOK_TIER=free so unit tests never demand VM paid-tier secrets."""
+    from webhook_agent.tools.search_tools import run_pytest
+
+    async def _run() -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "tests").mkdir()
+            (root / "tests" / "test_tier.py").write_text(
+                "import os\n\n"
+                "def test_tier_env() -> None:\n"
+                '    assert os.environ.get("WEBHOOK_TIER") == "free"\n',
+                encoding="utf-8",
+            )
+            env = LocalEnvironment(root)
+            with use_environment(env):
+                res = await run_pytest(["tests/test_tier.py"])
+            assert "PASSED" in res
+            assert "1 passed" in res
+
+    asyncio.run(_run())

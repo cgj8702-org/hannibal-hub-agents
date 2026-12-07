@@ -712,7 +712,7 @@ def test_search_files_during_agent_event_resolves_inside_pr_workspace(tmp_path: 
 async def test_execute_adk_runner_max_llm_calls_default_and_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify _execute_adk_runner configures max_llm_calls default to 10 and respects env overrides."""
+    """Verify _execute_adk_runner configures max_llm_calls default to 25 and respects env overrides."""
     from google.genai import types as genai_types
 
     captured_run_configs = []
@@ -738,10 +738,10 @@ async def test_execute_adk_runner_max_llm_calls_default_and_env(
         emitted_texts=[],
     )
     assert len(captured_run_configs) == 1
-    assert captured_run_configs[0].max_llm_calls == 15
+    assert captured_run_configs[0].max_llm_calls == 25
 
     # Test override
-    monkeypatch.setenv("MAX_AUDITOR_LLM_CALLS", "25")
+    monkeypatch.setenv("MAX_AUDITOR_LLM_CALLS", "30")
     await _execute_adk_runner(
         active_runner=runner,
         user_id="user1",
@@ -752,18 +752,24 @@ async def test_execute_adk_runner_max_llm_calls_default_and_env(
         emitted_texts=[],
     )
     assert len(captured_run_configs) == 2
-    assert captured_run_configs[1].max_llm_calls == 25
+    assert captured_run_configs[1].max_llm_calls == 30
 
 
 def test_agent_plugins_iteration_and_guardrail_budget() -> None:
-    """Verify WebhookAgent initializes iteration budget to 20 turns and guardrail window to 4."""
+    """Verify WebhookAgent attaches safety plugins without context-mutating pruning plugins."""
     from webhook_agent.core.agent_definition import WebhookAgent
+    from webhook_agent.core.guardrails import GuardrailsPlugin, IterationBudgetPlugin
+    from webhook_agent.core.sanitizer_plugin import PromptSanitizerPlugin
 
     agent = WebhookAgent(dry_run=True)
+    assert len(agent._app.plugins) == 3
+    assert isinstance(agent._app.plugins[0], IterationBudgetPlugin)
     assert agent._app.plugins[0].max_turns == 20
     assert agent._app.plugins[0].max_tool_calls == 25
+    assert isinstance(agent._app.plugins[1], GuardrailsPlugin)
     assert agent._app.plugins[1].failure_threshold == 6
     assert agent._app.plugins[1].no_progress_window == 4
+    assert isinstance(agent._app.plugins[2], PromptSanitizerPlugin)
 
 
 def test_second_sender_on_same_pr_shares_session_history() -> None:
@@ -2787,6 +2793,69 @@ async def test_execute_adk_runner_feeds_back_review_validation_error() -> None:
     assert any(r.tool == "review" and r.success for r in results)
 
 
+@pytest.mark.anyio
+async def test_execute_adk_runner_prompts_submission_when_thought_only_empty_turn() -> None:
+    """When a code audit investigates but emits thought-only empty output, prompt final submission."""
+    from google.genai import types as genai_types
+
+    calls = 0
+    received_directives: list[str] = []
+
+    class MockRunner:
+        async def run_async(self, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            new_msg = kwargs.get("new_message")
+            if new_msg and new_msg.parts:
+                received_directives.append(getattr(new_msg.parts[0], "text", "") or "")
+
+            if calls == 1:
+                fn_read = MagicMock()
+                fn_read.name = "read_file"
+                fn_read.response = "def ok(): pass"
+                yield MagicMock(
+                    usage_metadata=None,
+                    get_function_responses=lambda: [fn_read],
+                    content=None,
+                )
+                # Final step contains only thought=True text (emitted_texts stays empty).
+                yield MagicMock(
+                    usage_metadata=None,
+                    get_function_responses=list,
+                    content=MagicMock(
+                        parts=[MagicMock(text="Thinking through findings...", thought=True)]
+                    ),
+                )
+            elif calls == 2:
+                fn_rev = MagicMock()
+                fn_rev.name = "submit_sync_review"
+                fn_rev.response = {"result": "Submitted review"}
+                yield MagicMock(
+                    usage_metadata=None,
+                    get_function_responses=lambda: [fn_rev],
+                    content=None,
+                )
+
+    results: list[ActionResult] = []
+    emitted_texts: list[str] = []
+    user_msg = genai_types.Content(parts=[genai_types.Part.from_text(text="Audit PR")])
+
+    await _execute_adk_runner(
+        active_runner=MockRunner(),
+        user_id="user1",
+        session_id="sess-empty",
+        user_message=user_msg,
+        trace_id="tr-test-empty",
+        results=results,
+        emitted_texts=emitted_texts,
+        is_code_audit=True,
+    )
+
+    assert calls == 2
+    assert "no review submission tool call or visible review payload" in received_directives[1]
+    assert any(r.tool == "submit_sync_review" and r.success for r in results)
+
+
 def test_switch_model_rebuilds_workflow_and_app_nodes(monkeypatch: pytest.MonkeyPatch) -> None:
     """_switch_model must rebuild Workflow, App, and Runner so ADK graph nodes use the new model."""
     import asyncio
@@ -3871,3 +3940,265 @@ def test_jittered_exponential_backoff_caps_at_backoff_max(
     assert results[0].success is True
     delays = [call.args[0] for call in mock_sleep.call_args_list]
     assert delays == [2.5, 5.0, 5.0]
+
+
+def test_tool_submitted_review_marks_checkpoint_completed() -> None:
+    """Formal audits submitted via review tools must mark the commit checkpoint completed."""
+    mock_agent = _make_mock_execution_agent()
+
+    async def _runner_tool_review(*_args: Any, **kwargs: Any) -> None:
+        kwargs["results"].append(
+            ActionResult(
+                tool="submit_sync_review",
+                success=True,
+                detail="tool executed: {'result': 'Submitted review (APPROVE): https://github.com/owner/repo/pull/42#pullrequestreview-1'}",
+                action_result={
+                    "result": "Submitted review (APPROVE): https://github.com/owner/repo/pull/42#pullrequestreview-1"
+                },
+            )
+        )
+
+    with (
+        patch("webhook_agent.core.execution._resolve_tier", return_value="free"),
+        patch("webhook_agent.core.execution.get_active_api_key", return_value="same-key"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_completed"
+        ) as mock_mark_done,
+        patch("webhook_agent.core.execution._execute_adk_runner", side_effect=_runner_tool_review),
+    ):
+        results = execute_agent_event(
+            agent=mock_agent,
+            event_data=_make_pr_audit_event(),
+            gh_client=MagicMock(),
+            trace_id="trace-tool-mark-done",
+        )
+
+    assert len(results) == 1
+    mock_mark_done.assert_called_once_with("owner/repo", 42, "sha-abc")
+
+
+def test_skipped_tool_review_does_not_mark_checkpoint_completed() -> None:
+    """Skipped or deferred tool results must not falsely mark the checkpoint completed."""
+    mock_agent = _make_mock_execution_agent()
+
+    async def _runner_deferred(*_args: Any, **kwargs: Any) -> None:
+        kwargs["results"].append(
+            ActionResult(
+                tool="submit_sync_review",
+                success=True,
+                detail="tool executed: {'result': 'Deferred: PR head moved'}",
+                action_result={"result": "Deferred: PR head moved"},
+            )
+        )
+
+    with (
+        patch("webhook_agent.core.execution._resolve_tier", return_value="free"),
+        patch("webhook_agent.core.execution.get_active_api_key", return_value="same-key"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_completed"
+        ) as mock_mark_done,
+        patch("webhook_agent.core.execution._execute_adk_runner", side_effect=_runner_deferred),
+    ):
+        execute_agent_event(
+            agent=mock_agent,
+            event_data=_make_pr_audit_event(),
+            gh_client=MagicMock(),
+            trace_id="trace-tool-deferred",
+        )
+
+    mock_mark_done.assert_not_called()
+
+
+def test_pre_inference_circuit_breaker_exhaustion_saves_full_checkpoint_before_rate_limit() -> None:
+    """Turn-0 circuit-breaker depletion still saves full checkpoint metadata before mark_rate_limited."""
+    mock_agent = _make_mock_execution_agent()
+    mock_agent._current_model_name = "gemini-3.5-flash"
+    mock_agent._advance_model_chain.return_value = None
+    event_data = _make_pr_audit_event()
+
+    with (
+        patch("webhook_agent.core.execution._resolve_tier", return_value="paid"),
+        patch("webhook_agent.core.execution.get_active_api_key", return_value="same-key"),
+        patch(
+            "webhook_agent.core.execution._DEPLETED_MODEL_REGISTRY.is_depleted",
+            return_value=True,
+        ),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"
+        ) as mock_save,
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_rate_limited"
+        ) as mock_mark_rl,
+        patch("webhook_agent.core.execution._execute_adk_runner") as mock_runner,
+    ):
+        results = execute_agent_event(
+            agent=mock_agent,
+            event_data=event_data,
+            gh_client=MagicMock(),
+            trace_id="trace-cb-save",
+        )
+
+    mock_runner.assert_not_called()
+    mock_save.assert_called_once()
+    assert mock_save.call_args.kwargs["repo"] == "owner/repo"
+    assert mock_save.call_args.kwargs["pr_number"] == 42
+    assert mock_save.call_args.kwargs["head_sha"] == "sha-abc"
+    mock_mark_rl.assert_called_once()
+    assert len(results) == 1
+    assert results[0].success is False
+    assert "all candidate models depleted" in results[0].detail.lower()
+
+
+def test_spend_cap_403_fails_fast_without_depletion_or_rate_limit() -> None:
+    """403 spend-cap ClientError must raise immediately without cascading or poisoning checkpoints."""
+    from google.genai.errors import ClientError
+
+    mock_agent = _make_mock_execution_agent()
+    err_403 = ClientError(
+        403,
+        {
+            "error": {
+                "code": 403,
+                "message": "Spend cap breached for project: projects/1036232021761",
+                "status": "PERMISSION_DENIED",
+            }
+        },
+        None,
+    )
+
+    with (
+        patch("webhook_agent.core.execution._resolve_tier", return_value="paid"),
+        patch("webhook_agent.core.execution.get_active_api_key", return_value="same-key"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_rate_limited"
+        ) as mock_mark_rl,
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_failed"
+        ) as mock_mark_failed,
+        patch(
+            "webhook_agent.core.execution._execute_adk_runner",
+            side_effect=err_403,
+        ),
+    ):
+        with pytest.raises(ClientError):
+            execute_agent_event(
+                agent=mock_agent,
+                event_data=_make_pr_audit_event(),
+                gh_client=MagicMock(),
+                trace_id="trace-403-fail-fast",
+            )
+
+    mock_agent._advance_model_chain.assert_not_called()
+    mock_mark_rl.assert_not_called()
+    mock_mark_failed.assert_not_called()
+
+
+def test_resumed_checkpoint_closes_out_on_terminal_non_rate_limit_outcomes() -> None:
+    """Resumed checkpoints must transition out of rate_limited on fatal_error, abort, or unsubmitted review."""
+    from webhook_agent.core.cancellation import AbortAgentExecution
+
+    # 1. Fatal error on resumed checkpoint marks failed (prevents 60s retry loop)
+    mock_agent = _make_mock_execution_agent()
+    resumed_event = _make_pr_audit_event()
+    resumed_event["delivery_id"] = "resume-orig-1"
+    resumed_event["resumed_checkpoint"] = {"status": "rate_limited", "pr_number": 42}
+
+    with (
+        patch("webhook_agent.core.execution._resolve_tier", return_value="paid"),
+        patch("webhook_agent.core.execution.get_active_api_key", return_value="same-key"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value={"status": "rate_limited"},
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_failed"
+        ) as mock_mark_failed,
+        patch(
+            "webhook_agent.core.execution._execute_adk_runner",
+            side_effect=ValueError("non-transient crash"),
+        ),
+    ):
+        with pytest.raises(ValueError, match="non-transient crash"):
+            execute_agent_event(
+                agent=mock_agent,
+                event_data=dict(resumed_event),
+                gh_client=MagicMock(),
+                trace_id="trace-resumed-fatal",
+            )
+
+    mock_mark_failed.assert_called_once_with("owner/repo", 42, "sha-abc", "non-transient crash")
+
+    # 2. AbortAgentExecution on resumed checkpoint marks completed
+    with (
+        patch("webhook_agent.core.execution._resolve_tier", return_value="paid"),
+        patch("webhook_agent.core.execution.get_active_api_key", return_value="same-key"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value={"status": "rate_limited"},
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_completed"
+        ) as mock_mark_done,
+        patch(
+            "webhook_agent.core.execution._execute_adk_runner",
+            side_effect=AbortAgentExecution("PR closed"),
+        ),
+    ):
+        execute_agent_event(
+            agent=mock_agent,
+            event_data=dict(resumed_event),
+            gh_client=MagicMock(),
+            trace_id="trace-resumed-abort",
+        )
+
+    mock_mark_done.assert_called_once_with("owner/repo", 42, "sha-abc")
+
+    # 3. Resumed audit finishing without writeback marks failed instead of staying rate_limited
+    async def _runner_no_writeback(*_args: Any, **kwargs: Any) -> None:
+        kwargs["emitted_texts"].append("plain text with no review structure")
+
+    with (
+        patch("webhook_agent.core.execution._resolve_tier", return_value="paid"),
+        patch("webhook_agent.core.execution.get_active_api_key", return_value="same-key"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value={"status": "rate_limited"},
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_failed"
+        ) as mock_mark_failed_2,
+        patch(
+            "webhook_agent.core.execution._execute_adk_runner",
+            side_effect=_runner_no_writeback,
+        ),
+    ):
+        execute_agent_event(
+            agent=mock_agent,
+            event_data=dict(resumed_event),
+            gh_client=MagicMock(),
+            trace_id="trace-resumed-no-submit",
+        )
+
+    mock_mark_failed_2.assert_called_once()
