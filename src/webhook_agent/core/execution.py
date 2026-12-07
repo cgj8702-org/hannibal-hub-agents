@@ -1057,6 +1057,27 @@ def execute_agent_event(
             else ""
         )
 
+        # Save the full formal-audit checkpoint before entering the circuit-breaker /
+        # retry loop so Turn-0 model depletion still leaves a resumable checkpoint.
+        if policy.mode == Mode.FORMAL_AUDIT and pr_number and head_sha:
+            delivery_id = str(event_data.get("delivery_id") or "")
+            installation_id = event_data.get("installation_id")
+            review_checkpoint_manager.save_checkpoint(
+                repo=repo_full_name,
+                pr_number=pr_number,
+                head_sha=head_sha,
+                canonical=canonical,
+                precompiled_dossier=base_prompt_text,
+                pr_diff=str(raw.get("pr_diff") or ""),
+                diff_sha=str(raw.get("diff_sha") or ""),
+                changed_files=changed_files_list,
+                status="pending",
+                delivery_id=delivery_id,
+                sender=sender_login,
+                comment_body=comment_body,
+                installation_id=installation_id,
+            )
+
         est_prompt_tokens = (len(base_prompt_text) // 4) if base_prompt_text else None
         model_attempts = 0
         circuit_breaker_exhausted = False
@@ -1248,25 +1269,6 @@ def execute_agent_event(
                 ):
                     if sc_key in event_data:
                         user_state_map[sc_key] = event_data[sc_key]
-
-                if policy.mode == Mode.FORMAL_AUDIT and pr_number and head_sha:
-                    delivery_id = str(event_data.get("delivery_id") or "")
-                    installation_id = event_data.get("installation_id")
-                    review_checkpoint_manager.save_checkpoint(
-                        repo=repo_full_name,
-                        pr_number=pr_number,
-                        head_sha=head_sha,
-                        canonical=canonical,
-                        precompiled_dossier=base_prompt_text,
-                        pr_diff=str(raw.get("pr_diff") or ""),
-                        diff_sha=str(raw.get("diff_sha") or ""),
-                        changed_files=changed_files_list,
-                        status="pending",
-                        delivery_id=delivery_id,
-                        sender=sender_login,
-                        comment_body=comment_body,
-                        installation_id=installation_id,
-                    )
 
                 # Execute runner
                 await _execute_adk_runner(

@@ -31,6 +31,19 @@ def _safe_doc_id(repo: str, pr_number: int, head_sha: str) -> str:
     return f"{safe_repo}__{pr_number}__{head_sha}"
 
 
+def _parse_safe_doc_id(doc_id: str) -> tuple[str, int, str] | None:
+    """Recover ``(repo, pr_number, head_sha)`` from a canonical checkpoint document ID."""
+    if not isinstance(doc_id, str) or "__" not in doc_id:
+        return None
+    parts = doc_id.rsplit("__", 2)
+    if len(parts) != 3:
+        return None
+    safe_repo, pr_str, head_sha = parts
+    if not safe_repo or not pr_str.isdigit() or not head_sha:
+        return None
+    return (safe_repo.replace("__", "/"), int(pr_str), head_sha)
+
+
 MAX_CHECKPOINT_DIFF_BYTES = 400 * 1024  # 400 KiB max for PR diff
 MAX_CHECKPOINT_DOSSIER_BYTES = 500 * 1024  # 500 KiB max for precompiled dossier
 DEFAULT_MAX_LOCAL_CACHE_ENTRIES = 256
@@ -249,6 +262,31 @@ class ReviewCheckpointManager:
                         data.get("resume_after"), fallback_ts=data.get("resume_after_ts")
                     )
                     if res_after is None or now >= res_after:
+                        if (
+                            not data.get("repo")
+                            or not data.get("pr_number")
+                            or not data.get("head_sha")
+                        ):
+                            raw_doc_id = getattr(doc, "id", None)
+                            parsed = (
+                                _parse_safe_doc_id(raw_doc_id)
+                                if isinstance(raw_doc_id, str)
+                                else None
+                            )
+                            if parsed is not None:
+                                data.setdefault("repo", parsed[0])
+                                data.setdefault("pr_number", parsed[1])
+                                data.setdefault("head_sha", parsed[2])
+                        if (
+                            not data.get("repo")
+                            or not data.get("pr_number")
+                            or not data.get("head_sha")
+                        ):
+                            logger.warning(
+                                "Skipping malformed resumable checkpoint without repo/pr_number/head_sha: %s",
+                                getattr(doc, "id", "<unknown>"),
+                            )
+                            continue
                         resumable_docs.append(data)
                 return resumable_docs
             except Exception as exc:
@@ -434,6 +472,9 @@ class ReviewCheckpointManager:
                 )
                 db.collection(self.collection_name).document(doc_id).set(
                     {
+                        "repo": repo,
+                        "pr_number": pr_number,
+                        "head_sha": head_sha,
                         "status": "rate_limited",
                         "last_error": error_message,
                         "updated_at": timestamp_val,
@@ -487,6 +528,9 @@ class ReviewCheckpointManager:
                 )
                 db.collection(self.collection_name).document(doc_id).set(
                     {
+                        "repo": repo,
+                        "pr_number": pr_number,
+                        "head_sha": head_sha,
                         "status": "completed",
                         "updated_at": timestamp_val,
                     },

@@ -3954,3 +3954,47 @@ def test_skipped_tool_review_does_not_mark_checkpoint_completed() -> None:
         )
 
     mock_mark_done.assert_not_called()
+
+
+def test_pre_inference_circuit_breaker_exhaustion_saves_full_checkpoint_before_rate_limit() -> None:
+    """Turn-0 circuit-breaker depletion still saves full checkpoint metadata before mark_rate_limited."""
+    mock_agent = _make_mock_execution_agent()
+    mock_agent._current_model_name = "gemini-3.5-flash"
+    mock_agent._advance_model_chain.return_value = None
+    event_data = _make_pr_audit_event()
+
+    with (
+        patch("webhook_agent.core.execution._resolve_tier", return_value="paid"),
+        patch("webhook_agent.core.execution.get_active_api_key", return_value="same-key"),
+        patch(
+            "webhook_agent.core.execution._DEPLETED_MODEL_REGISTRY.is_depleted",
+            return_value=True,
+        ),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"
+        ) as mock_save,
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_rate_limited"
+        ) as mock_mark_rl,
+        patch("webhook_agent.core.execution._execute_adk_runner") as mock_runner,
+    ):
+        results = execute_agent_event(
+            agent=mock_agent,
+            event_data=event_data,
+            gh_client=MagicMock(),
+            trace_id="trace-cb-save",
+        )
+
+    mock_runner.assert_not_called()
+    mock_save.assert_called_once()
+    assert mock_save.call_args.kwargs["repo"] == "owner/repo"
+    assert mock_save.call_args.kwargs["pr_number"] == 42
+    assert mock_save.call_args.kwargs["head_sha"] == "sha-abc"
+    mock_mark_rl.assert_called_once()
+    assert len(results) == 1
+    assert results[0].success is False
+    assert "all candidate models depleted" in results[0].detail.lower()

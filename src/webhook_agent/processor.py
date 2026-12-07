@@ -640,7 +640,10 @@ class WebhookProcessor:
                 if not payload.get("changed_files") and resumed_checkpoint.get("changed_files"):
                     payload["changed_files"] = resumed_checkpoint["changed_files"]
 
-        if not dry_run and not resumed_checkpoint:
+        has_cached_checkpoint_context = bool(
+            resumed_checkpoint and (raw.get("pr_diff") or payload.get("precompiled_dossier"))
+        )
+        if not dry_run and not has_cached_checkpoint_context:
             _prefetch_pr_diff(gh, repo_name, payload)
             _prefetch_inline_comment_context(gh, repo_name, payload)
             _prefetch_previous_bot_reviews(gh, repo_name, payload)

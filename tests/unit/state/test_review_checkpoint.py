@@ -556,3 +556,73 @@ def test_build_resume_payload_preserves_canonical_event_installation_and_unique_
     p_rr = build_resume_payload(cp_rr)
     assert p_rr["event_name"] == "pull_request"
     assert p_rr["action"] == "review_requested"
+
+
+def test_list_resumable_backfills_identity_from_doc_id_and_skips_malformed():
+    """Firestore rate_limited docs missing repo/pr_number/head_sha recover them from doc.id."""
+    from webhook_agent.state.review_checkpoint import build_resume_payload
+
+    mgr = ReviewCheckpointManager(collection_name="test_checkpoints", sliding_ttl_days=14)
+    mock_db = MagicMock()
+    mgr._db = mock_db
+    mgr._initialized = True
+
+    now = datetime.datetime.now(datetime.UTC)
+    partial_doc = MagicMock()
+    partial_doc.id = "cgj8702-org__STExtension__12__a6dbd79a1b9e9b4066ec14ff6fac158a40dec2cc"
+    partial_doc.to_dict.return_value = {
+        "status": "rate_limited",
+        "last_error": "All candidate models depleted",
+        "resume_after": now - datetime.timedelta(seconds=30),
+        "expire_at": now + datetime.timedelta(days=14),
+    }
+
+    bad_doc = MagicMock()
+    bad_doc.id = "corrupt-doc-id"
+    bad_doc.to_dict.return_value = {
+        "status": "rate_limited",
+        "resume_after": now - datetime.timedelta(seconds=30),
+        "expire_at": now + datetime.timedelta(days=14),
+    }
+
+    mock_db.collection.return_value.where.return_value.stream.return_value = [
+        partial_doc,
+        bad_doc,
+    ]
+
+    resumable = mgr.list_resumable()
+    assert len(resumable) == 1
+    assert resumable[0]["repo"] == "cgj8702-org/STExtension"
+    assert resumable[0]["pr_number"] == 12
+    assert resumable[0]["head_sha"] == "a6dbd79a1b9e9b4066ec14ff6fac158a40dec2cc"
+
+    payload = build_resume_payload(resumable[0])
+    assert payload["repository"]["full_name"] == "cgj8702-org/STExtension"
+    assert payload["raw_payload"]["pull_request"]["number"] == 12
+    assert payload["raw_payload"]["pull_request"]["head"]["sha"] == (
+        "a6dbd79a1b9e9b4066ec14ff6fac158a40dec2cc"
+    )
+
+
+def test_mark_rate_limited_and_completed_persist_identity_fields_to_firestore():
+    """mark_rate_limited and mark_completed always include repo, pr_number, and head_sha."""
+    mgr = ReviewCheckpointManager(collection_name="test_checkpoints", sliding_ttl_days=14)
+    mock_db = MagicMock()
+    doc_ref = mock_db.collection.return_value.document.return_value
+    mgr._db = mock_db
+    mgr._initialized = True
+
+    mgr.mark_rate_limited("owner/repo", 77, "sha77", "All candidate models depleted")
+    rl_payload = doc_ref.set.call_args[0][0]
+    assert rl_payload["repo"] == "owner/repo"
+    assert rl_payload["pr_number"] == 77
+    assert rl_payload["head_sha"] == "sha77"
+    assert rl_payload["status"] == "rate_limited"
+
+    doc_ref.set.reset_mock()
+    mgr.mark_completed("owner/repo", 77, "sha77")
+    comp_payload = doc_ref.set.call_args[0][0]
+    assert comp_payload["repo"] == "owner/repo"
+    assert comp_payload["pr_number"] == 77
+    assert comp_payload["head_sha"] == "sha77"
+    assert comp_payload["status"] == "completed"

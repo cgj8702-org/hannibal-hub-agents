@@ -1581,6 +1581,64 @@ class TestBaseBranchMergeSync:
             assert "precompiled_dossier" not in payload
             assert "pr_diff" not in payload["raw_payload"]
 
+    def test_process_event_resumed_checkpoint_without_diff_still_prefetches(self, monkeypatch):
+        from unittest.mock import MagicMock, patch
+
+        monkeypatch.setenv("ENABLE_AUTOMATIC_PR_REVIEWS", "1")
+        monkeypatch.setenv("REVIEW_WAIT_FOR_CI", "0")
+        processor = WebhookProcessor()
+        processor._gh = MagicMock()
+        mock_pr = MagicMock()
+        mock_pr.state = "open"
+        mock_pr.head.sha = "sha_resume_partial"
+        processor._gh.get_repo.return_value.get_pull.return_value = mock_pr
+        processor._webhook_agent = MagicMock()
+
+        payload = {
+            "canonical": "pull_request.opened",
+            "delivery_id": "delivery-resumed-partial-1",
+            "event_name": "pull_request",
+            "action": "opened",
+            "sender": {"login": "developer"},
+            "repository": {"full_name": "owner/repo"},
+            "raw_payload": {
+                "pull_request": {
+                    "number": 100,
+                    "state": "open",
+                    "head": {"sha": "sha_resume_partial"},
+                }
+            },
+        }
+
+        partial_checkpoint = {
+            "status": "rate_limited",
+            "last_error": "All candidate models depleted",
+        }
+
+        with (
+            patch(
+                "webhook_agent.events.tier1_router.last_bot_review_sha", return_value=(False, "")
+            ),
+            patch(
+                "webhook_agent.processor.review_checkpoint_manager.get_resumable",
+                return_value=partial_checkpoint,
+            ),
+            patch("webhook_agent.processor._prefetch_pr_diff") as mock_prefetch_diff,
+            patch(
+                "webhook_agent.processor._prefetch_inline_comment_context"
+            ) as mock_prefetch_inline,
+            patch(
+                "webhook_agent.processor._prefetch_previous_bot_reviews"
+            ) as mock_prefetch_reviews,
+            patch("webhook_agent.processor._add_eyes_reaction"),
+        ):
+            processor.process_event(payload)
+
+            mock_prefetch_diff.assert_called_once()
+            mock_prefetch_inline.assert_called_once()
+            mock_prefetch_reviews.assert_called_once()
+            assert processor._webhook_agent.plan_and_execute.call_count == 1
+
     def test_process_event_skips_prefetch_when_pr_closed(self):
         """When PR payload indicates closed state, process_event must skip prefetch and agent execution."""
         from unittest.mock import MagicMock, patch
