@@ -735,15 +735,11 @@ def _check_review_section_completeness(
     report: dict[str, Any],
     state: Any,
 ) -> str | None:
-    """Reject formal review submissions that omit required template Sections 5-8."""
+    """Reject formal review submissions that omit required template Sections 6-8."""
     if not _has_tracked_coverage(state):
         return None
 
     missing: list[str] = []
-    if not _has_populated_entries(report.get("risks_and_edge_cases")):
-        missing.append(
-            "`risks_and_edge_cases` (Section 5: state operational boundaries, edge cases, or assumptions checked; non-blocking)"
-        )
     if not _has_populated_entries(report.get("verified_invariants")):
         missing.append(
             "`verified_invariants` (Section 6: cite >= 1 diff-grounded `path:line` or `test_*` guarantee)"
@@ -766,7 +762,7 @@ def _check_review_section_completeness(
     return (
         f"Incomplete Review Sections Gate: Before submitting via `{tool_name}`, "
         f"populate missing required sections: {'; '.join(missing)}. "
-        "Note: `risks_and_edge_cases` and `context_gaps` are informational and do NOT block `APPROVE`."
+        "Note: `risks_and_edge_cases` (optional) and `context_gaps` are informational and do NOT block `APPROVE`."
     )
 
 

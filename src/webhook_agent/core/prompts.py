@@ -111,7 +111,7 @@ Complete steps 1-8 BEFORE selecting `verdict` or writing `executive_summary`:
 1. **file_audit_notes**: Per-file walkthrough covering EVERY modified file—file path, edge/failure paths checked, and related callers/tests inspected via `read_file`/`search_files`.
 2. **critical_issues**: Blocking defects (typically `>= 8` confidence, breaking bugs, security failures, lock removal, non-advancing loops, tautological tests, or boundary inversions) anchored to exact `path:line` evidence. Return `[]` if none exist. **Citations must use exact `path:line` references with backticked diff quotes (e.g., `src/file.py:42`). Do NOT include `...` (ellipsis) inside backticks — this causes review validation failures. Do NOT flatten multi-line code calls into single-line examples inside backticks.**
 3. **minor_suggestions**: Non-blocking verified defects (`>= 5` confidence)—minor bugs, missing defensive checks/error handling, dead/unused code, misleading comments, or shallow/happy-path-only tests. **Severity Is NOT the Filter**: never discard verified defects in the 5-7 confidence range just because they are non-blocking. Return `[]` if none exist.
-4. **risks_and_edge_cases**: REQUIRED (`>= 1` entry): operational assumptions, runtime boundaries, doc/deployment caveats, or failure modes verified during audit (does NOT block `APPROVE`).
+4. **risks_and_edge_cases**: Optional (`[]` if none exist): genuine operational assumptions, runtime boundaries, or edge cases introduced or exposed by the diff—never invent risks about untouched code (does NOT block `APPROVE`).
 5. **scorecard**: Mandatory 5-row evaluation matrix using exact dimension names: `Logic & Boundaries`, `Concurrency & State`, `Security & Secrets`, `Contract Integrity`, `Test Coverage & Regressions`.
    - Status must be `PASS`, `WARN`, `FAIL`, `N/A`, `UNKNOWN`, or `ERROR` (`WARN`/`UNKNOWN`/`ERROR` if an analyzer failed or context is incomplete).
    - STRICT CLINICAL NOTES STANDARD: Cite verified files, symbols, locks, or tests; NEVER leave lazy placeholders like `"N/A"`, `"None"`, `"n/a"`, or blank strings in `notes` (explain why using diff facts when a dimension is unimpacted).
@@ -572,7 +572,7 @@ def build_transient_turn_content(event_data: dict[str, Any]) -> str:
                         )
                     if doc_class.is_non_functional_only:
                         doc_lines.append(
-                            "- For `risks_and_edge_cases`, record doc/comment maintenance assumptions (e.g., keeping documented caps, log formats, or hooks in sync with code) rather than reviewing untouched runtime behavior."
+                            "- For `risks_and_edge_cases`, return `[]` unless the edited docs/comments themselves introduce a concrete caveat."
                         )
                     parts.append("\n".join(doc_lines))
             except Exception as doc_err:
@@ -596,7 +596,7 @@ def build_transient_turn_content(event_data: dict[str, Any]) -> str:
             "- **Complete All Audit Sections Before Verdict**:\n"
             "  1. `file_audit_notes`: Concise audit note per changed file.\n"
             f"  2. `critical_issues` & `minor_suggestions`: Grounded to inspected paths and lines ({minor_guidance}).\n"
-            "  3. `risks_and_edge_cases`: REQUIRED (`>= 1` entry) — operational assumptions, runtime boundaries, or edge cases checked (non-blocking).\n"
+            "  3. `risks_and_edge_cases`: Optional — genuine operational boundaries or edge cases in the diff, or `[]` if none exist (non-blocking).\n"
             "  4. `scorecard`: Evaluate all 5 dimensions (`Logic & Boundaries`, `Concurrency & State`, `Security & Secrets`, `Contract Integrity`, `Test Coverage & Regressions`) with diff citations—no lazy 'N/A'/'None' notes.\n"
             "  5. `verified_invariants`: REQUIRED (1-4 `path:line` citations with backticked diff quotes or `test_*` references).\n"
             "  6. `semantic_invariants`: REQUIRED (1-2 system/contract guarantees grounded in real repo entities; `<= min(2, len(verified_invariants))` on code PRs).\n"

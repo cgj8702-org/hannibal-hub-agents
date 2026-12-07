@@ -524,3 +524,6 @@ def test_formal_audit_turn_includes_doc_and_comment_scope_guidance(tmp_path) -> 
     assert "Fact-check concrete technical claims" in msg
     assert "RemoteMCP.py, index.js" in msg
     assert "Do NOT flag untouched pre-existing runtime logic" in msg
+    assert "return `[]` unless the edited docs/comments themselves introduce" in msg
+    assert "`risks_and_edge_cases`: Optional" in msg
+    assert "**risks_and_edge_cases**: Optional" in STATIC_REVIEW_INSTRUCTION
