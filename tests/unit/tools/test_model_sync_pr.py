@@ -45,6 +45,14 @@ def test_has_manual_commits_detection() -> None:
     assert m.has_manual_commits([sync_msg, manual_msg]) is True
 
 
+def test_redact_secrets_masks_tokens() -> None:
+    """_redact_secrets must scrub embedded URL credentials and explicit token values."""
+    raw = "git push https://x-access-token:ghp_secret123@github.com/org/repo.git failed (ghp_secret123)"
+    cleaned = m._redact_secrets(raw, ("ghp_secret123",))
+    assert "ghp_secret123" not in cleaned
+    assert "x-access-token:***@github.com" in cleaned
+
+
 def test_normalize_artifact_ignores_updated_at() -> None:
     """Registry normalization must ignore updated_at differences."""
     reg_a = json.dumps({"models": [{"name": "models/a"}], "updated_at": "2026-12-07T01:00:00"})

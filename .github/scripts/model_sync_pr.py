@@ -60,6 +60,15 @@ class RegistryDiff:
         return bool(self.added or self.removed or self.updated)
 
 
+def _redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
+    """Mask embedded URL tokens or explicit secret values before logging/raising."""
+    redacted = re.sub(r"(x-access-token:)[^@\s]+(@)", r"\1***\2", text)
+    for secret in extra_secrets:
+        if secret:
+            redacted = redacted.replace(secret, "***")
+    return redacted
+
+
 def _run(
     cmd: Sequence[str],
     *,
@@ -79,9 +88,16 @@ def _run(
         check=False,
     )
     if check and proc.returncode != 0:
+        secrets = (
+            merged_env.get("GH_TOKEN", ""),
+            merged_env.get("GITHUB_TOKEN", ""),
+        )
+        safe_cmd = _redact_secrets(" ".join(cmd), secrets)
+        safe_out = _redact_secrets(proc.stdout, secrets)
+        safe_err = _redact_secrets(proc.stderr, secrets)
         raise RuntimeError(
-            f"Command failed ({proc.returncode}): {' '.join(cmd)}\n"
-            f"stdout: {proc.stdout}\nstderr: {proc.stderr}"
+            f"Command failed ({proc.returncode}): {safe_cmd}\n"
+            f"stdout: {safe_out}\nstderr: {safe_err}"
         )
     return proc
 
