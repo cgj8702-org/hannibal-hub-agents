@@ -374,3 +374,189 @@ def format_findings_for_agent(findings: list[dict[str, Any]]) -> str:
             lines.append(f"   Recommendation: {rec}")
 
     return "\n".join(lines)
+
+
+_LEGACY_SCORECARD_ROW_RE = re.compile(
+    r"^\|\s*\*{0,2}([^|*]+?)\*{0,2}\s*\|\s*([^|]*?\b(?:PASS|WARN|FAIL|UNKNOWN|ERROR|N/?A)\b[^|]*)\s*\|\s*([^|]+?)\s*\|$",
+    re.IGNORECASE,
+)
+_STATUS_TOKEN_RE = re.compile(r"\b(PASS|WARN|FAIL|UNKNOWN|ERROR|N/?A)\b", re.IGNORECASE)
+
+
+def _parse_legacy_scorecard_rows(body: str) -> list[dict[str, str]]:
+    """Extract scorecard rows from legacy Markdown review tables when metadata lacks scorecard."""
+    rows: list[dict[str, str]] = []
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("|") or line.startswith(("|---", "| ---")):
+            continue
+        match = _LEGACY_SCORECARD_ROW_RE.match(line)
+        if not match:
+            continue
+        dim = match.group(1).strip()
+        if dim.lower() in ("dimension", "audit dimension", "check"):
+            continue
+        raw_status = match.group(2).strip()
+        status_m = _STATUS_TOKEN_RE.search(raw_status)
+        status = status_m.group(1).upper() if status_m else raw_status.upper()
+        notes = match.group(3).strip()
+        rows.append({"dimension": dim, "status": status, "notes": notes})
+    return rows
+
+
+def _format_compact_issue(item: dict[str, Any], default_cat: str) -> str:
+    """Format a critical issue, minor suggestion, or risk dict into one crisp line."""
+    cat = str(item.get("category") or default_cat).upper()
+    path = str(item.get("path") or item.get("file_path") or "").strip()
+    line_num = item.get("line") or item.get("line_number")
+    loc = ""
+    if path:
+        loc = f" [{path}:{line_num}]" if line_num else f" [{path}]"
+    if cat == "RISK" or ("risk" in item and "description" not in item):
+        risk_txt = str(item.get("risk") or item.get("description") or "").strip()
+        rec_txt = str(item.get("recommendation") or "").strip()
+        return f"[{cat}]{loc} {risk_txt}" + (f" (Recommendation: {rec_txt})" if rec_txt else "")
+    desc = str(item.get("description") or "").strip()
+    return f"[{cat}]{loc} {desc}"
+
+
+def format_prior_reviews_for_discussion(
+    previous_bot_reviews: str,
+    fallback_findings: list[dict[str, Any]] | None = None,
+) -> str:
+    """Summarize prior bot review verdicts, scorecards, and findings for conversational Q&A.
+
+    Surfaces concrete non-PASS scorecard dimensions (e.g. WARN/FAIL/UNKNOWN),
+    unverified_claims, critical issues, minor suggestions, and risks while
+    stripping HTML metadata comments and Markdown image noise.
+    """
+    raw_text = (previous_bot_reviews or "").strip()
+    if not raw_text:
+        if fallback_findings:
+            return format_findings_for_agent(fallback_findings)
+        return "No prior bot reviews recorded on this PR."
+
+    chunks = re.split(r"\n\n---\n\n(?=Review \(State:\s*[^)]+\):)", raw_text)
+    sections: list[str] = []
+
+    for idx, chunk in enumerate(chunks, 1):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        header_match = re.match(r"^Review \(State:\s*([^)]+)\):\s*\n?", chunk)
+        github_state = header_match.group(1).strip().upper() if header_match else ""
+        body = chunk[header_match.end() :] if header_match else chunk
+        meta = extract_review_metadata(body) or {}
+
+        verdict = str(meta.get("verdict") or "").strip().upper()
+        if not verdict:
+            headline_m = re.search(r"Code Review:\s*`?([A-Z_]+)`?", body)
+            if headline_m:
+                verdict = headline_m.group(1).upper()
+            elif github_state:
+                state_map = {
+                    "COMMENTED": "COMMENT",
+                    "CHANGES_REQUESTED": "REQUEST_CHANGES",
+                    "APPROVED": "APPROVE",
+                }
+                verdict = state_map.get(github_state, github_state)
+            else:
+                verdict = "UNKNOWN"
+
+        sha = str(
+            meta.get("sha")
+            or meta.get("reviewed_sha")
+            or meta.get("commit_id")
+            or meta.get("head_sha")
+            or ""
+        ).strip()
+        if not sha:
+            sha_m = re.search(r"Reviewed at commit:\s*`?([0-9a-fA-F]{7,40})`?", body)
+            if sha_m:
+                sha = sha_m.group(1)
+
+        scorecard = meta.get("scorecard")
+        if not isinstance(scorecard, list) or not scorecard:
+            scorecard = _parse_legacy_scorecard_rows(body)
+
+        non_pass_rows: list[str] = []
+        pass_dims: list[str] = []
+        for row in scorecard:
+            if not isinstance(row, dict):
+                continue
+            dim = str(row.get("dimension") or "").strip()
+            status = str(row.get("status") or "").strip().upper()
+            notes = str(row.get("notes") or "").strip()
+            if not dim:
+                continue
+            if status in ("PASS", "NA", "N/A"):
+                pass_dims.append(f"{dim} ({status})")
+            else:
+                non_pass_rows.append(f"  - [{status}] {dim}: {notes}")
+
+        unverified = meta.get("unverified_claims")
+        if not isinstance(unverified, list):
+            unverified = []
+
+        if any(k in meta for k in ("critical_issues", "minor_suggestions", "risks")):
+            crits = [c for c in meta.get("critical_issues", []) if isinstance(c, dict)]
+            suggs = [s for s in meta.get("minor_suggestions", []) if isinstance(s, dict)]
+            risks = [r for r in meta.get("risks", []) if isinstance(r, dict)]
+        else:
+            legacy = parse_legacy_review_findings(body)
+            crits = legacy.get("critical_issues", [])
+            suggs = legacy.get("minor_suggestions", [])
+            risks = legacy.get("risks", [])
+
+        header_bits = [f"Verdict: {verdict}"]
+        if github_state:
+            header_bits.append(f"GitHub State: {github_state}")
+        if sha:
+            header_bits.append(f"Commit: {sha[:12]}")
+        lines = [f"Review #{idx} ({' | '.join(header_bits)}):"]
+
+        if non_pass_rows:
+            lines.append(f"- Non-PASS Scorecard Dimensions ({len(non_pass_rows)}):")
+            lines.extend(non_pass_rows)
+        elif scorecard:
+            lines.append(f"- Non-PASS Scorecard Dimensions (0): all {len(scorecard)} passed/N/A.")
+        if pass_dims:
+            lines.append(f"- Passing Scorecard Dimensions: {', '.join(pass_dims)}")
+
+        if unverified:
+            lines.append(f"- Unverified Claims ({len(unverified)}):")
+            for claim in unverified:
+                lines.append(f"  - {str(claim).strip()}")
+        else:
+            lines.append("- Unverified Claims: 0")
+
+        lines.append(f"- Critical Issues ({len(crits)})" + (":" if crits else ": 0"))
+        for c in crits:
+            lines.append(f"  - {_format_compact_issue(c, 'CRITICAL')}")
+
+        lines.append(f"- Minor Suggestions ({len(suggs)})" + (":" if suggs else ": 0"))
+        for s in suggs:
+            lines.append(f"  - {_format_compact_issue(s, 'SUGGESTION')}")
+
+        if risks:
+            lines.append(f"- Risks / Edge Cases ({len(risks)}):")
+            for r in risks:
+                lines.append(f"  - {_format_compact_issue(r, 'RISK')}")
+        else:
+            lines.append("- Risks / Edge Cases: 0")
+
+        unresolved = [
+            res
+            for res in meta.get("resolutions", [])
+            if isinstance(res, dict) and str(res.get("status") or "").upper() == "UNRESOLVED"
+        ]
+        if unresolved:
+            lines.append(f"- Unresolved Prior Items ({len(unresolved)}):")
+            for res in unresolved:
+                desc = str(res.get("item_description") or "").strip()
+                cat = str(res.get("category") or "").upper()
+                lines.append(f"  - [{cat}] {desc}")
+
+        sections.append("\n".join(lines))
+
+    return "\n\n".join(sections) if sections else "No prior bot reviews recorded on this PR."

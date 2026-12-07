@@ -6,9 +6,12 @@ Adapted directly from adk-samples/.github/scripts/prepare_review_diff.py for han
 from __future__ import annotations
 
 import ast
+import io
 import logging
 import math
 import re
+import textwrap
+import tokenize
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -168,6 +171,526 @@ class DiffFilterResult:
 
 TEST_PATH = re.compile(r"(^|/)tests?/|(^|/)test_[^/]*$|_test\.[a-z]+$", re.IGNORECASE)
 PROSE_EXT = {".md", ".markdown", ".rst", ".txt", ".adoc"}
+C_STYLE_COMMENT_EXT = {
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".ts",
+    ".tsx",
+    ".mts",
+    ".cts",
+    ".java",
+    ".go",
+    ".rs",
+    ".c",
+    ".cpp",
+    ".cc",
+    ".cxx",
+    ".h",
+    ".hpp",
+    ".cs",
+    ".swift",
+    ".kt",
+    ".kts",
+    ".scala",
+    ".php",
+    ".css",
+    ".scss",
+    ".less",
+}
+
+
+@dataclass
+class DiffChangeClassification:
+    """Breakdown of changed files into documentation, comment-only code, and executable code."""
+
+    prose_files: list[str] = field(default_factory=list)
+    comment_only_code_files: list[str] = field(default_factory=list)
+    executable_code_files: list[str] = field(default_factory=list)
+    other_files: list[str] = field(default_factory=list)
+    has_doc_changes: bool = False
+    is_non_functional_only: bool = False
+
+
+_INLINE_HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _parse_diff_change_blocks(
+    diff_text: str,
+) -> tuple[dict[str, list[tuple[list[tuple[int, str]], list[tuple[int, str]]]]], set[str]]:
+    """Parse git diff into per-file contiguous (-removed, +added) blocks and deleted file paths."""
+    blocks_by_file: dict[str, list[tuple[list[tuple[int, str]], list[tuple[int, str]]]]] = {}
+    deleted_files: set[str] = set()
+    current_old_path: str | None = None
+    current_path: str | None = None
+    new_line = 0
+    removed: list[tuple[int, str]] = []
+    added: list[tuple[int, str]] = []
+
+    def _flush() -> None:
+        nonlocal removed, added
+        if current_path is not None and (removed or added):
+            blocks_by_file.setdefault(current_path, []).append((removed, added))
+        removed = []
+        added = []
+
+    for row in diff_text.splitlines():
+        if row.startswith("--- "):
+            _flush()
+            raw_old = row[4:].strip()
+            current_old_path = (
+                None if raw_old == "/dev/null" else _strip_side_prefix(_unquote_git_path(raw_old))
+            )
+            continue
+        if row.startswith("+++ "):
+            _flush()
+            raw_new = row[4:].strip()
+            if raw_new == "/dev/null":
+                current_path = None
+                if current_old_path:
+                    deleted_files.add(current_old_path)
+            else:
+                current_path = _strip_side_prefix(_unquote_git_path(raw_new))
+                blocks_by_file.setdefault(current_path, [])
+            continue
+        header = _INLINE_HUNK_HEADER.match(row)
+        if header:
+            _flush()
+            new_line = int(header.group(3))
+            continue
+        if row.startswith("\\"):
+            continue
+        if current_path is None:
+            continue
+        if row.startswith("-"):
+            removed.append((max(1, new_line), row[1:]))
+        elif row.startswith("+"):
+            added.append((new_line, row[1:]))
+            new_line += 1
+        else:
+            _flush()
+            new_line += 1
+
+    _flush()
+    return blocks_by_file, deleted_files
+
+
+def _python_line_kinds(source_text: str) -> tuple[set[int], set[int], set[int]] | None:
+    """Return (executable_code_lines, docstring_lines, multiline_string_lines) for Python."""
+    try:
+        tree = ast.parse(source_text)
+    except SyntaxError:
+        return None
+
+    docstring_lines: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if (
+                node.body
+                and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant)
+                and isinstance(node.body[0].value.value, str)
+            ):
+                stmt = node.body[0]
+                end_ln = getattr(stmt, "end_lineno", None) or stmt.lineno
+                docstring_lines.update(range(stmt.lineno, end_ln + 1))
+
+    non_comment_tokens = {
+        tokenize.COMMENT,
+        tokenize.NL,
+        tokenize.NEWLINE,
+        tokenize.INDENT,
+        tokenize.DEDENT,
+        tokenize.ENCODING,
+        tokenize.ENDMARKER,
+    }
+    token_lines: set[int] = set()
+    multiline_string_lines: set[int] = set()
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(source_text).readline):
+            if tok.type not in non_comment_tokens:
+                start_ln = tok.start[0]
+                end_ln = tok.end[0]
+                token_lines.update(range(start_ln, end_ln + 1))
+                if tok.type == tokenize.STRING and start_ln < end_ln:
+                    multiline_string_lines.update(range(start_ln, end_ln + 1))
+    except (tokenize.TokenError, IndentationError):
+        return None
+
+    multiline_string_lines -= docstring_lines
+    return (token_lines - docstring_lines), docstring_lines, multiline_string_lines
+
+
+def _python_inline_comment_only_pair(old_line: str, new_line: str) -> bool:
+    """Return True if two single Python lines differ only in trailing comments or trailing spaces."""
+    if old_line.strip() == new_line.strip():
+        return True
+    old_indent = len(old_line) - len(old_line.lstrip())
+    new_indent = len(new_line) - len(new_line.lstrip())
+    if old_indent != new_indent:
+        return False
+
+    ignored = {
+        tokenize.COMMENT,
+        tokenize.NL,
+        tokenize.NEWLINE,
+        tokenize.ENCODING,
+        tokenize.ENDMARKER,
+    }
+    try:
+        old_toks = [
+            (t.type, t.string)
+            for t in tokenize.generate_tokens(io.StringIO(old_line.lstrip()).readline)
+            if t.type not in ignored
+        ]
+        new_toks = [
+            (t.type, t.string)
+            for t in tokenize.generate_tokens(io.StringIO(new_line.lstrip()).readline)
+            if t.type not in ignored
+        ]
+    except (tokenize.TokenError, IndentationError):
+        return False
+    if not old_toks or not new_toks:
+        return False
+    return old_toks == new_toks
+
+
+def _is_pure_python_docstring_deletion(lines: list[str]) -> bool:
+    """Check whether removed Python lines form only a standalone triple-quoted docstring."""
+    non_empty = [ln for ln in lines if ln.strip() and not ln.lstrip().startswith("#")]
+    if not non_empty:
+        return True
+    first = non_empty[0].lstrip()
+    if not first.startswith(('"""', "'''", 'r"""', "r'''", 'u"""', "u'''")):
+        return False
+    snippet = textwrap.dedent("\n".join(non_empty))
+    try:
+        mod = ast.parse(snippet)
+    except SyntaxError:
+        return False
+    return (
+        len(mod.body) == 1
+        and isinstance(mod.body[0], ast.Expr)
+        and isinstance(mod.body[0].value, ast.Constant)
+        and isinstance(mod.body[0].value.value, str)
+    )
+
+
+def extract_python_changed_executable_lines(
+    diff_text: str,
+    repo_root: Path | None = None,
+) -> dict[str, set[int]]:
+    """Map each modified Python path in diff_text to changed non-comment, non-docstring lines."""
+    blocks_by_file, _ = _parse_diff_change_blocks(diff_text)
+    exec_lines_by_file: dict[str, set[int]] = {}
+
+    for rel_path, blocks in blocks_by_file.items():
+        if not rel_path.endswith(".py"):
+            continue
+        line_kinds: tuple[set[int], set[int], set[int]] | None = None
+        if repo_root is not None:
+            full_path = repo_root / rel_path
+            if full_path.is_file():
+                try:
+                    line_kinds = _python_line_kinds(full_path.read_text(encoding="utf-8"))
+                except OSError:
+                    line_kinds = None
+
+        multiline_str_lines = line_kinds[2] if line_kinds is not None else set()
+
+        file_exec: set[int] = set()
+        for removed, added in blocks:
+            inline_skipped_indices: set[int] = set()
+            if removed and added and len(removed) == len(added):
+                for idx, ((_, del_text), (add_ln, add_text)) in enumerate(
+                    zip(removed, added, strict=True)
+                ):
+                    if add_ln not in multiline_str_lines and _python_inline_comment_only_pair(
+                        del_text, add_text
+                    ):
+                        inline_skipped_indices.add(idx)
+
+            for idx, (add_ln, add_text) in enumerate(added):
+                if idx in inline_skipped_indices:
+                    continue
+                if line_kinds is not None:
+                    code_lines, _doc_lines, _multi = line_kinds
+                    if add_ln in code_lines:
+                        file_exec.add(add_ln)
+                else:
+                    stripped = add_text.strip()
+                    if stripped and not stripped.startswith("#"):
+                        file_exec.add(add_ln)
+
+            if removed:
+                rem_texts_for_doc_check: list[tuple[int, str]] = []
+                for idx, (anchor_ln, del_text) in enumerate(removed):
+                    if idx in inline_skipped_indices:
+                        continue
+                    stripped = del_text.strip()
+                    if not stripped or stripped.startswith("#"):
+                        continue
+                    if line_kinds is not None and anchor_ln in line_kinds[1]:
+                        continue
+                    rem_texts_for_doc_check.append((anchor_ln, del_text))
+
+                if rem_texts_for_doc_check and not _is_pure_python_docstring_deletion(
+                    [t for _, t in rem_texts_for_doc_check]
+                ):
+                    for anchor_ln, _ in rem_texts_for_doc_check:
+                        file_exec.add(anchor_ln)
+
+        exec_lines_by_file[rel_path] = file_exec
+
+    return exec_lines_by_file
+
+
+def _c_style_comment_and_blank_lines(source_text: str) -> set[int]:
+    """Return 1-based line numbers in C-style/JS/TS code containing only blanks or comments."""
+    comment_only: set[int] = set()
+    in_block_comment = False
+
+    for line_no, line in enumerate(source_text.splitlines(), start=1):
+        i = 0
+        n = len(line)
+        has_code = False
+        in_single = False
+        in_double = False
+        in_template = False
+
+        while i < n:
+            ch = line[i]
+            nxt = line[i + 1] if i + 1 < n else ""
+
+            if in_block_comment:
+                if ch == "*" and nxt == "/":
+                    in_block_comment = False
+                    i += 2
+                    continue
+                i += 1
+                continue
+
+            if in_single or in_double or in_template:
+                has_code = True
+                if ch == "\\":
+                    i += 2
+                    continue
+                if in_single and ch == "'":
+                    in_single = False
+                elif in_double and ch == '"':
+                    in_double = False
+                elif in_template and ch == "`":
+                    in_template = False
+                i += 1
+                continue
+
+            if ch.isspace():
+                i += 1
+                continue
+
+            if ch == "/" and nxt == "/":
+                break
+
+            if ch == "/" and nxt == "*":
+                close_idx = line.find("*/", i + 2)
+                if close_idx != -1:
+                    i = close_idx + 2
+                    continue
+                if not has_code or i == 0 or line[i - 1].isspace() or line[i - 1] in ";{}":
+                    in_block_comment = True
+                break
+
+            has_code = True
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "`":
+                in_template = True
+            i += 1
+
+        if not has_code:
+            comment_only.add(line_no)
+
+    return comment_only
+
+
+def _is_c_style_block_comment_only(
+    rel_path: str,
+    blocks: list[tuple[list[tuple[int, str]], list[tuple[int, str]]]],
+    repo_root: Path | None,
+) -> tuple[bool, bool]:
+    """Return (is_comment_only, touched_comments) for a C-style/JS/TS source file."""
+    comment_lines: set[int] | None = None
+    if repo_root is not None:
+        full_path = repo_root / rel_path
+        if full_path.is_file():
+            try:
+                comment_lines = _c_style_comment_and_blank_lines(
+                    full_path.read_text(encoding="utf-8")
+                )
+            except OSError:
+                comment_lines = None
+
+    touched_comments = False
+    for removed, added in blocks:
+        has_jsdoc_marker = any(
+            t.strip().startswith(("/*", "/**", "*/", "//")) for _, t in (*removed, *added)
+        )
+        # Check inline trailing // comment change on single-line pairs
+        if (
+            removed
+            and added
+            and len(removed) == len(added)
+            and all(
+                _strip_c_inline_comment(r[1]) == _strip_c_inline_comment(a[1])
+                for r, a in zip(removed, added, strict=True)
+            )
+        ):
+            touched_comments = True
+            continue
+
+        for add_ln, add_text in added:
+            stripped = add_text.strip()
+            if not stripped:
+                continue
+            if comment_lines is not None:
+                if add_ln in comment_lines:
+                    touched_comments = True
+                    continue
+                return False, touched_comments
+            if stripped.startswith(("//", "/*", "/**", "*/")) or (
+                has_jsdoc_marker and (stripped == "*" or stripped.startswith("* "))
+            ):
+                touched_comments = True
+                continue
+            return False, touched_comments
+
+        for _anchor_ln, del_text in removed:
+            stripped = del_text.strip()
+            if not stripped:
+                continue
+            if stripped.startswith(("//", "/*", "/**", "*/")) or (
+                stripped == "*" or stripped.startswith("* ")
+            ):
+                touched_comments = True
+                continue
+            return False, touched_comments
+
+    return True, touched_comments
+
+
+def _strip_c_inline_comment(line: str) -> str:
+    """Strip a trailing // comment outside quotes to detect inline-comment-only edits."""
+    in_single = False
+    in_double = False
+    in_template = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        nxt = line[i + 1] if i + 1 < n else ""
+        if in_single or in_double or in_template:
+            if ch == "\\":
+                i += 2
+                continue
+            if in_single and ch == "'":
+                in_single = False
+            elif in_double and ch == '"':
+                in_double = False
+            elif in_template and ch == "`":
+                in_template = False
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            return line[:i].rstrip()
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "`":
+            in_template = True
+        i += 1
+    return line.rstrip()
+
+
+def classify_diff_changes(
+    changed_files: Iterable[str],
+    diff_text: str = "",
+    repo_root: Path | None = None,
+) -> DiffChangeClassification:
+    """Classify changed PR files into prose docs, comment-only source edits, and code edits."""
+    files = list(dict.fromkeys(changed_files))
+    result = DiffChangeClassification()
+    if not files:
+        return result
+
+    blocks_by_file, deleted_files = (
+        _parse_diff_change_blocks(diff_text) if diff_text else ({}, set())
+    )
+    py_exec_map = (
+        extract_python_changed_executable_lines(diff_text, repo_root=repo_root) if diff_text else {}
+    )
+    touched_any_comment_or_doc = False
+
+    for raw_path in files:
+        norm_path = _strip_side_prefix(raw_path)
+        ext = Path(norm_path).suffix.lower()
+        if ext in PROSE_EXT:
+            result.prose_files.append(norm_path)
+            touched_any_comment_or_doc = True
+            continue
+
+        if norm_path in deleted_files or not diff_text or norm_path not in blocks_by_file:
+            if ext == ".py" or ext in C_STYLE_COMMENT_EXT:
+                result.executable_code_files.append(norm_path)
+            else:
+                result.other_files.append(norm_path)
+            continue
+
+        blocks = blocks_by_file[norm_path]
+        if ext == ".py":
+            has_blocks = bool(blocks)
+            if has_blocks and not py_exec_map.get(norm_path):
+                result.comment_only_code_files.append(norm_path)
+                # Detect docstrings / comments touched
+                for rem, add in blocks:
+                    for _, txt in (*rem, *add):
+                        if txt.strip():
+                            touched_any_comment_or_doc = True
+                            break
+            else:
+                result.executable_code_files.append(norm_path)
+                if diff_text:
+                    # Still detect docstring additions in mixed Python PRs
+                    for rem, add in blocks:
+                        for _, txt in (*rem, *add):
+                            if txt.lstrip().startswith(('"""', "'''")):
+                                touched_any_comment_or_doc = True
+                                break
+        elif ext in C_STYLE_COMMENT_EXT:
+            is_comment_only, touched_comments = _is_c_style_block_comment_only(
+                norm_path, blocks, repo_root
+            )
+            if touched_comments:
+                touched_any_comment_or_doc = True
+            if blocks and is_comment_only:
+                result.comment_only_code_files.append(norm_path)
+            else:
+                result.executable_code_files.append(norm_path)
+        else:
+            result.other_files.append(norm_path)
+
+    result.has_doc_changes = bool(result.prose_files) or touched_any_comment_or_doc
+    result.is_non_functional_only = (
+        not result.executable_code_files
+        and not result.other_files
+        and bool(result.prose_files or result.comment_only_code_files)
+    )
+    return result
+
+
 MIN_PARTIAL_BYTES = 1000
 TRUNCATED_MARKER = "[... this file was truncated here ...]"
 TRUNCATED_MARKER_BYTES = len(TRUNCATED_MARKER.encode("utf-8")) + 2

@@ -300,3 +300,116 @@ def test_evaluate_test_coverage_integrity_critical_tautology_returns_fail():
     assert item.status == "FAIL"
     assert "CRITICAL: Tautological test defect(s) detected" in item.notes
     assert "SELF_MOCKING" in report.to_markdown()
+
+
+def test_analyze_with_diff_ignores_untouched_symbols_and_comment_only_edits(
+    tmp_path: Path,
+) -> None:
+    """When diff_text touches only comments or one function, untouched symbols are skipped."""
+    (tmp_path / "mod.py").write_text(
+        "# Header comment changed\n"
+        "# Second comment changed\n"
+        "def untouched_one():\n"
+        "    return 1\n"
+        "\n"
+        "def edited_func(x: int) -> int:\n"
+        "    return x * 2\n",
+        encoding="utf-8",
+    )
+
+    comment_only_diff = (
+        "diff --git a/mod.py b/mod.py\n"
+        "--- a/mod.py\n"
+        "+++ b/mod.py\n"
+        "@@ -1,3 +1,3 @@\n"
+        "-# Old header\n"
+        "+# Header comment changed\n"
+        "-# Old second\n"
+        "+# Second comment changed\n"
+        " def untouched_one():\n"
+    )
+
+    analyzer = TestImpactAnalyzer(repo_root=tmp_path)
+    comment_report = analyzer.analyze(["mod.py"], diff_text=comment_only_diff)
+    assert comment_report.coverages == []
+    assert evaluate_test_coverage_integrity(comment_report).status == "PASS"
+
+    func_diff = (
+        "diff --git a/mod.py b/mod.py\n"
+        "--- a/mod.py\n"
+        "+++ b/mod.py\n"
+        "@@ -6,2 +6,2 @@\n"
+        " def edited_func(x: int) -> int:\n"
+        "-    return x\n"
+        "+    return x * 2\n"
+    )
+    func_report = analyzer.analyze(["mod.py"], diff_text=func_diff)
+    assert [c.symbol_name for c in func_report.coverages] == ["edited_func"]
+    assert func_report.coverages[0].status == TestCoverageStatus.UNCOVERED
+
+
+def test_analyze_finds_singular_test_dir_camelcase_module_and_indirect_helpers(
+    tmp_path: Path,
+) -> None:
+    """TestImpactAnalyzer discovers test/test_<snake>.py and covers called/nested helpers."""
+    (tmp_path / "RemoteMCP.py").write_text(
+        "def _clamp_delay(val: int) -> int:\n"
+        "    return max(0, min(val, 60))\n"
+        "\n"
+        "def _cancel_pending() -> None:\n"
+        "    pass\n"
+        "\n"
+        "def control_lovense_toy(delay: int = 0) -> None:\n"
+        "    def _run_delayed() -> int:\n"
+        "        return _clamp_delay(delay)\n"
+        "    _run_delayed()\n",
+        encoding="utf-8",
+    )
+
+    test_dir = tmp_path / "test"
+    test_dir.mkdir()
+    (test_dir / "test_remote_mcp.py").write_text(
+        "import RemoteMCP as R\n"
+        "\n"
+        "def test_delay_is_clamped():\n"
+        "    assert R._clamp_delay(999) == 60\n"
+        "\n"
+        "def test_max_pending_enforced():\n"
+        "    R._cancel_pending()\n"
+        "\n"
+        "def test_delay_schedules_then_fires_without_blocking():\n"
+        "    R.control_lovense_toy(delay=30)\n",
+        encoding="utf-8",
+    )
+
+    diff_text = (
+        "diff --git a/RemoteMCP.py b/RemoteMCP.py\n"
+        "--- a/RemoteMCP.py\n"
+        "+++ b/RemoteMCP.py\n"
+        "@@ -1,10 +1,10 @@\n"
+        " def _clamp_delay(val: int) -> int:\n"
+        "-    return val\n"
+        "+    return max(0, min(val, 60))\n"
+        " \n"
+        " def _cancel_pending() -> None:\n"
+        "-    return None\n"
+        "+    pass\n"
+        " \n"
+        " def control_lovense_toy(delay: int = 0) -> None:\n"
+        "     def _run_delayed() -> int:\n"
+        "-        return delay\n"
+        "+        return _clamp_delay(delay)\n"
+        "     _run_delayed()\n"
+    )
+
+    analyzer = TestImpactAnalyzer(repo_root=tmp_path)
+    report = analyzer.analyze(["RemoteMCP.py"], diff_text=diff_text)
+
+    by_sym = {c.symbol_name: c for c in report.coverages}
+    assert set(by_sym) == {"_clamp_delay", "_cancel_pending", "control_lovense_toy", "_run_delayed"}
+    assert by_sym["_clamp_delay"].status == TestCoverageStatus.COVERED
+    assert "test/test_remote_mcp.py::test_delay_is_clamped" in by_sym["_clamp_delay"].covering_tests
+    assert by_sym["_cancel_pending"].status == TestCoverageStatus.COVERED
+    assert by_sym["control_lovense_toy"].status == TestCoverageStatus.COVERED
+    assert by_sym["_run_delayed"].status == TestCoverageStatus.COVERED
+    assert evaluate_test_coverage_integrity(report).status == "PASS"

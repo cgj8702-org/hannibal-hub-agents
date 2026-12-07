@@ -1123,7 +1123,7 @@ async def test_before_tool_callback_caps_required_reads_at_three_and_allows_docs
 
 @pytest.mark.anyio
 async def test_before_tool_callback_blocks_incomplete_sections_5_to_8() -> None:
-    """Both submit_initial_review and submit_sync_review must populate Sections 5-8."""
+    """Both submit_initial_review and submit_sync_review must populate Sections 6-8 (risks optional)."""
     from unittest.mock import MagicMock
 
     from webhook_agent.core.callbacks import before_tool_callback
@@ -1173,14 +1173,13 @@ async def test_before_tool_callback_blocks_incomplete_sections_5_to_8() -> None:
             }
         )
 
-        # Missing all of Sections 5-8 -> rejected naming every missing section
+        # Missing all of Sections 6-8 -> rejected naming every missing required section (risks optional)
         blocked_all = await before_tool_callback(
             tool, {"pr_number": 99, "report": dict(base_report)}, _make_ctx()
         )
         assert blocked_all is not None
         assert "Incomplete Review Sections Gate" in blocked_all["error"]
         for field_name in (
-            "risks_and_edge_cases",
             "verified_invariants",
             "semantic_invariants",
             "context_gaps",
@@ -1191,7 +1190,7 @@ async def test_before_tool_callback_blocks_incomplete_sections_5_to_8() -> None:
         # Lazy placeholder strings must also be rejected
         placeholder_report = {
             **base_report,
-            "risks_and_edge_cases": [{"risk": "None recorded.", "recommendation": ""}],
+            "risks_and_edge_cases": [],
             "verified_invariants": ["N/A"],
             "semantic_invariants": ["None"],
             "context_gaps": ["-"],
@@ -1202,16 +1201,16 @@ async def test_before_tool_callback_blocks_incomplete_sections_5_to_8() -> None:
         assert blocked_placeholder is not None
         assert "Incomplete Review Sections Gate" in blocked_placeholder["error"]
 
-        # Populating Sections 5-7 + context_gaps passes
-        valid_gaps_report = {**base_report, **_complete_report()}
+        # Populating Sections 6-7 + context_gaps passes even when risks_and_edge_cases is empty
+        valid_empty_risks_report = {**base_report, **_complete_report(), "risks_and_edge_cases": []}
         assert (
             await before_tool_callback(
-                tool, {"pr_number": 99, "report": valid_gaps_report}, _make_ctx()
+                tool, {"pr_number": 99, "report": valid_empty_risks_report}, _make_ctx()
             )
             is None
         )
 
-        # Populating Sections 5-7 + unverified_claims (without context_gaps) also satisfies Section 8
+        # Populating Sections 6-7 + unverified_claims (without context_gaps) also satisfies Section 8
         valid_claims_report = {
             **base_report,
             "risks_and_edge_cases": [{"risk": "Assumes CLI binary on PATH."}],

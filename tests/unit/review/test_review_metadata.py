@@ -508,3 +508,48 @@ def test_string_only_invariant_gets_no_fabricated_citation(model: type) -> None:
     md = resp.to_markdown(verdict="COMMENT")
     assert "`codebase`" not in md
     assert "Retries are capped" in md
+
+
+def test_format_prior_reviews_for_discussion_surfaces_warn_and_legacy_tables() -> None:
+    """Discussion summary exposes non-PASS scorecard reasons, SHA, and findings without HTML."""
+    from webhook_agent.review.metadata import format_prior_reviews_for_discussion
+
+    structured_body = (
+        "## 🛡️ Code Review: `COMMENT`\n\n---\n\n### 8. Residual Uncertainty\n"
+        "<!-- hannibal-review-metadata: "
+        '{"verdict":"COMMENT","sha":"a6dbd79a1b9e9b40",'
+        '"scorecard":[{"dimension":"Logic & Boundaries","status":"PASS","notes":"OK"},'
+        '{"dimension":"Test Coverage & Regressions","status":"WARN","notes":"Modified code contains 13 symbol(s) lacking direct test references."}],'
+        '"critical_issues":[],"minor_suggestions":[],"unverified_claims":[],'
+        '"risks":[{"risk":"_pending cleanup order","recommendation":"Keep cleanup on exit"}]} -->'
+    )
+    legacy_body = (
+        "## 🛡️ Code Review: `REQUEST_CHANGES`\n"
+        "Reviewed at commit: `1234abcd`\n\n"
+        "| Dimension | Status | Notes |\n"
+        "|---|---|---|\n"
+        "| **Security & Secrets** | ❌ FAIL | Hardcoded key found |\n\n"
+        "### 3. Critical Issues & Blockers\n"
+        "* 🔴 `src/auth.py:12`: Hardcoded API secret\n"
+    )
+    combined = (
+        f"Review (State: COMMENTED):\n{structured_body}"
+        f"\n\n---\n\nReview (State: CHANGES_REQUESTED):\n{legacy_body}"
+    )
+
+    summary = format_prior_reviews_for_discussion(combined)
+    assert "hannibal-review-metadata" not in summary
+    assert (
+        "Review #1 (Verdict: COMMENT | GitHub State: COMMENTED | Commit: a6dbd79a1b9e):" in summary
+    )
+    assert "[WARN] Test Coverage & Regressions: Modified code contains 13 symbol(s)" in summary
+    assert "Critical Issues (0): 0" in summary
+    assert "[RISK] _pending cleanup order" in summary
+    assert (
+        "Review #2 (Verdict: REQUEST_CHANGES | GitHub State: CHANGES_REQUESTED | Commit: 1234abcd):"
+        in summary
+    )
+    assert "[FAIL] Security & Secrets: Hardcoded key found" in summary
+    assert "[CRITICAL]" in summary
+    assert "src/auth.py:12" in summary
+    assert "Hardcoded API secret" in summary

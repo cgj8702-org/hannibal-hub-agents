@@ -48,6 +48,7 @@ class SignatureSpec:
     required_kwonly_args: frozenset[str] = field(default_factory=frozenset)
     is_method: bool = False
     first_arg_is_self: bool = False
+    end_line: int = 0
 
 
 @dataclass(frozen=True)
@@ -256,6 +257,7 @@ class SymbolDefinitionVisitor(ast.NodeVisitor):
             required_kwonly_args=frozenset(req_kwonly),
             is_method=is_method,
             first_arg_is_self=first_arg_is_self,
+            end_line=getattr(node, "end_lineno", None) or node.lineno,
         )
         self.signatures[node.name] = sig
         self.signatures[qualname] = sig
