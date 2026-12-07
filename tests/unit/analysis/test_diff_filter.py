@@ -209,3 +209,132 @@ def test_extract_enclosing_ast_blocks_and_markdown(tmp_path: Path) -> None:
     res = filter_review_diff(diff_text, repo_root=tmp_path)
     assert len(res.enclosing_scopes) == 1
     assert "def Worker.run" in res.enclosing_scopes_markdown
+
+
+def test_extract_python_changed_executable_lines_excludes_comments_and_docstrings(
+    tmp_path: Path,
+) -> None:
+    """Only non-comment, non-docstring executable Python edits trigger line hits."""
+    from webhook_agent.analysis.diff_filter import extract_python_changed_executable_lines
+
+    src_file = tmp_path / "app.py"
+    src_file.write_text(
+        "# header note updated\n"
+        'SQL = """\n'
+        "# keep inside string\n"
+        "SELECT 1\n"
+        '"""\n'
+        "\n"
+        "def keep() -> int:\n"
+        '    """Updated docstring."""\n'
+        "    x = 1  # inline comment updated\n"
+        "    return x\n"
+        "\n"
+        "def touched() -> int:\n"
+        "    val = 2\n"
+        "    return val + 1\n",
+        encoding="utf-8",
+    )
+
+    diff_text = (
+        "diff --git a/app.py b/app.py\n"
+        "--- a/app.py\n"
+        "+++ b/app.py\n"
+        "@@ -1,3 +1,3 @@\n"
+        "-# header note old\n"
+        "+# header note updated\n"
+        ' SQL = """\n'
+        "-# old heading\n"
+        "+# keep inside string\n"
+        "@@ -7,7 +7,8 @@ def keep() -> int:\n"
+        " def keep() -> int:\n"
+        '-    """Old docstring."""\n'
+        '+    """Updated docstring."""\n'
+        "-    x = 1  # inline old\n"
+        "+    x = 1  # inline comment updated\n"
+        "     return x\n"
+        " \n"
+        " def touched() -> int:\n"
+        "-    val = 1\n"
+        "+    val = 2\n"
+    )
+
+    exec_map = extract_python_changed_executable_lines(diff_text, repo_root=tmp_path)
+    assert exec_map["app.py"] == {3, 13}
+
+
+def test_classify_diff_changes_separates_prose_comment_only_and_executable_files(
+    tmp_path: Path,
+) -> None:
+    """Doc/comment/JSDoc edits are distinguished from executable source modifications."""
+    from webhook_agent.analysis.diff_filter import classify_diff_changes
+
+    (tmp_path / "README.md").write_text("# Extension\n", encoding="utf-8")
+    (tmp_path / "RemoteMCP.py").write_text(
+        "# line 1\n# updated comment\ndef run():\n    return 1\n", encoding="utf-8"
+    )
+    (tmp_path / "index.js").write_text(
+        "const re = /foo/*bar/;\n"
+        "/**\n"
+        " * Updated JSDoc block.\n"
+        " */\n"
+        "// trailing note\n"
+        "function dispatch() {\n"
+        "  return re;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    doc_only_diff = (
+        "diff --git a/README.md b/README.md\n"
+        "--- a/README.md\n"
+        "+++ b/README.md\n"
+        "@@ -1 +1 @@\n"
+        "-# Old\n"
+        "+# Extension\n"
+        "diff --git a/RemoteMCP.py b/RemoteMCP.py\n"
+        "--- a/RemoteMCP.py\n"
+        "+++ b/RemoteMCP.py\n"
+        "@@ -1,3 +1,3 @@\n"
+        " # line 1\n"
+        "-# old comment\n"
+        "+# updated comment\n"
+        " def run():\n"
+        "diff --git a/index.js b/index.js\n"
+        "--- a/index.js\n"
+        "+++ b/index.js\n"
+        "@@ -2,5 +2,5 @@ const re = /foo/*bar/;\n"
+        " /**\n"
+        "- * Old JSDoc block.\n"
+        "+ * Updated JSDoc block.\n"
+        "  */\n"
+        "-// old note\n"
+        "+// trailing note\n"
+    )
+
+    res = classify_diff_changes(
+        ["README.md", "RemoteMCP.py", "index.js"],
+        doc_only_diff,
+        repo_root=tmp_path,
+    )
+    assert res.prose_files == ["README.md"]
+    assert res.comment_only_code_files == ["RemoteMCP.py", "index.js"]
+    assert res.executable_code_files == []
+    assert res.has_doc_changes is True
+    assert res.is_non_functional_only is True
+
+    # Editing actual JS runtime code flips executable_code_files and is_non_functional_only
+    js_exec_diff = (
+        "diff --git a/index.js b/index.js\n"
+        "--- a/index.js\n"
+        "+++ b/index.js\n"
+        "@@ -6,3 +6,3 @@\n"
+        " function dispatch() {\n"
+        "-  return null;\n"
+        "+  return re;\n"
+        " }\n"
+    )
+    res_exec = classify_diff_changes(["index.js"], js_exec_diff, repo_root=tmp_path)
+    assert res_exec.executable_code_files == ["index.js"]
+    assert res_exec.comment_only_code_files == []
+    assert res_exec.is_non_functional_only is False

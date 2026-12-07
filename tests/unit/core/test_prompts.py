@@ -425,3 +425,102 @@ def test_prompts_composed_without_contradictions_and_cover_all_sections() -> Non
     assert "submit_sync_review" in sync_round3
     assert "risks_and_edge_cases" in sync_round3
     assert "context_gaps" in sync_round3
+
+
+def test_conversational_turn_surfaces_prior_review_scorecard_without_sync_tracker() -> None:
+    """Conversational follow-ups get verdict/scorecard triggers instead of SyncReviewResponse tracker."""
+    from webhook_agent.core.prompts import (
+        CONVERSATIONAL_INSTRUCTION,
+        build_transient_turn_content,
+    )
+
+    assert "non-`PASS` scorecard dimension(s)" in CONVERSATIONAL_INSTRUCTION
+    assert "never a generic GitHub definition of `COMMENT`" in CONVERSATIONAL_INSTRUCTION
+
+    prior_review = (
+        "Review (State: COMMENTED):\n## Review\n"
+        "<!-- hannibal-review-metadata: "
+        '{"verdict":"COMMENT","sha":"a6dbd79a1b9e",'
+        '"scorecard":[{"dimension":"Test Coverage & Regressions","status":"WARN",'
+        '"notes":"Modified code contains 13 symbol(s) (_clamp_delay) lacking direct test references."}],'
+        '"critical_issues":[],"minor_suggestions":[],"unverified_claims":[],"risks":[]} -->'
+    )
+    msg = build_transient_turn_content(
+        {
+            "canonical": "issue_comment.created",
+            "sender": {"login": "reviewer"},
+            "raw_payload": {
+                "issue": {
+                    "number": 12,
+                    "title": "Docs & JSDoc updates",
+                    "pull_request": {"url": "x"},
+                },
+                "comment": {"body": "@hannibal Why was your review downgraded to COMMENT?"},
+                "previous_bot_reviews": prior_review,
+                "prior_reviews_had_findings": True,
+                "prior_actionable_findings": [],
+            },
+        }
+    )
+
+    assert "### 💬 Prior Bot Review Context (For Discussion Only)" in msg
+    assert "Verdict: COMMENT" in msg
+    assert "[WARN] Test Coverage & Regressions: Modified code contains 13 symbol(s)" in msg
+    assert "SyncReviewResponse" not in msg
+    assert "ACTION DIRECTIVE FOR RESOLUTION TRACKER" not in msg
+
+
+def test_formal_audit_turn_includes_doc_and_comment_scope_guidance(tmp_path) -> None:
+    """Formal audits of README/doc/comment diffs direct prose fact-checking and protect context code."""
+    from webhook_agent.core.prompts import STATIC_REVIEW_INSTRUCTION, build_transient_turn_content
+
+    assert "Documentation, README & Comment Auditing" in STATIC_REVIEW_INSTRUCTION
+
+    (tmp_path / "README.md").write_text("# Docs\n", encoding="utf-8")
+    (tmp_path / "RemoteMCP.py").write_text(
+        "# header comment\ndef run():\n    return 1\n", encoding="utf-8"
+    )
+    (tmp_path / "index.js").write_text("/**\n * Doc.\n */\nfunction ok() {}\n", encoding="utf-8")
+
+    diff_text = (
+        "diff --git a/README.md b/README.md\n"
+        "--- a/README.md\n"
+        "+++ b/README.md\n"
+        "@@ -1 +1 @@\n"
+        "-# Old\n"
+        "+# Docs\n"
+        "diff --git a/RemoteMCP.py b/RemoteMCP.py\n"
+        "--- a/RemoteMCP.py\n"
+        "+++ b/RemoteMCP.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        "-# old\n"
+        "+# header comment\n"
+        " def run():\n"
+        "diff --git a/index.js b/index.js\n"
+        "--- a/index.js\n"
+        "+++ b/index.js\n"
+        "@@ -1,3 +1,3 @@\n"
+        " /**\n"
+        "- * Old.\n"
+        "+ * Doc.\n"
+        "  */\n"
+    )
+
+    msg = build_transient_turn_content(
+        {
+            "canonical": "pull_request.opened",
+            "sender": {"login": "author"},
+            "workspace_path": str(tmp_path),
+            "raw_payload": {
+                "pull_request": {"number": 12, "title": "Docs cleanup"},
+                "changed_files": ["README.md", "RemoteMCP.py", "index.js"],
+                "pr_diff": diff_text,
+            },
+        }
+    )
+
+    assert "### 📝 Documentation & Comment Scope Guidance" in msg
+    assert "Non-Functional Diff Only" in msg
+    assert "Fact-check concrete technical claims" in msg
+    assert "RemoteMCP.py, index.js" in msg
+    assert "Do NOT flag untouched pre-existing runtime logic" in msg

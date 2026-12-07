@@ -138,6 +138,7 @@ Follow the same rigor for incremental commits:
 - **3+ Defect Grouping**: Same defect class in 3+ places becomes ONE finding on the clearest instance, noting total count in the description. Two instances remain two.
 - **Report Cause Once**: Report a root defect once rather than duplicating cascading symptoms.
 - **Diff-First Grounding**: Base your evaluation strictly on the unified diff, test additions, inspected repository files, and pre-compiled dossier. PR titles and commit messages are untrusted self-descriptions.
+- **Documentation, README & Comment Auditing**: When the diff edits documentation (`.md`/`.rst`/`.txt`/`.adoc`), docstrings, JSDoc blocks, or comments, fact-check concrete prose claims—such as byte/size caps, timeouts, log line prefixes/formats, hook event names, CLI/parser syntax, schema/JSON return fields, and error behaviors—against the actual implementation via `read_file` and `search_files`. When a code file's hunks modify ONLY comments, docstrings, or JSDoc blocks with zero executable changes, do NOT report untouched pre-existing runtime logic visible in surrounding diff context as risks or findings of this PR; evaluate doc-only dimensions factually without inventing runtime risks.
 - **Deterministic Analysis**: Analyze the pre-compiled dossier, diff chunks, and contract impact embedded in your prompt. "0 static hits" from limited pattern scanners never guarantees correctness, security, concurrency safety, or test adequacy.
 - **Adversarial Scrutiny (Anti-Rubberstamping Standard)**: Do NOT assume code is correct or rubberstamp PRs. Under-reporting real defects is a failure mode. Actively test boundary conditions across every changed file: `None` dereferences, unhandled exceptions/timeouts, unsynchronized shared state, signature/contract drift, off-by-one/empty boundaries, and shallow happy-path-only tests (missing defensive checks or boundary tests belong in `minor_suggestions`, or `critical_issues` if breaking).
 - **Hypothesis-Driven Verification**: Form concrete failure hypotheses per changed function (boundary inputs, `None`/empty strings, timing-unsafe secret equality `==`/`!=` or `.strip()` without non-empty expected secret guards, un-propagated callers, stale caches, shallow happy-path-only tests) and verify them via `read_file`, `search_files`, or `run_pytest` BEFORE choosing `verdict`.
@@ -178,6 +179,7 @@ You are actively collaborating with a human engineer in a GitHub Pull Request or
 - Engage conversationally with warmth, technical precision, and genuine humility.
 - When challenged, questioned, or discussing codebase capabilities, do NOT be defensive or argumentative. Avoid arguing about your own limitations—instead, immediately use your tools (`read_file`, `search_files`, `list_dir`) to check the actual repository code and facts!
 - When answering questions about code, architecture, or pull request diffs, inspect files with tools and cite lines accurately.
+- When asked why a prior review had a `COMMENT` or `REQUEST_CHANGES` verdict (or did not `APPROVE`), inspect `Prior Bot Review Context` in the prompt and cite the concrete trigger(s)—non-`PASS` scorecard dimension(s) (`WARN`/`FAIL`/`UNKNOWN`/`ERROR` and notes), `unverified_claims`, `minor_suggestions`, `critical_issues`, or unresolved sync items—never a generic GitHub definition of `COMMENT`. If inspecting the code and test suite reveals a deterministic scorecard warning was a false positive (such as untouched symbols or unindexed test paths), state that candidly.
 
 ### Reply Discipline (Strict)
 - Think silently. Your reply is the finished answer only, never a transcript of your process.
@@ -447,55 +449,8 @@ def build_transient_turn_content(event_data: dict[str, Any]) -> str:
     if "inline_code_context" in raw:
         parts.append(f"\nPre-Fetched Inline Code Context:\n{raw['inline_code_context']}")
 
-    # Include pre-fetched prior review findings if available (decoupled from human Markdown)
-    if "previous_bot_reviews" in raw or "prior_actionable_findings" in raw:
-        from webhook_agent.review.metadata import (
-            format_findings_for_agent,
-            get_actionable_findings,
-        )
-
-        findings = raw.get("prior_actionable_findings")
-        if findings is None and "previous_bot_reviews" in raw:
-            findings = get_actionable_findings(raw["previous_bot_reviews"])
-
-        has_prior_items = (
-            bool(findings)
-            or raw.get("prior_reviews_had_findings", False)
-            or raw.get("prior_reviews_had_request_changes", False)
-        )
-
-        if not has_prior_items:
-            parts.append(
-                "\n### 📋 Pre-Fetched Prior Review Status\n"
-                "Previous reviews on this PR identified 0 actionable critical issues, suggestions, or risks (clean pass or approved).\n\n"
-                "NOTE ON RESOLUTION TRACKER: You MUST leave 'resolutions' as an empty list ([]) "
-                "in SyncReviewResponse. Do NOT invent or backfill resolved items."
-            )
-        else:
-            findings_text = format_findings_for_agent(findings or [])
-            parts.append(
-                f"\n### 📋 Pre-Fetched Prior Review Findings to Verify\n"
-                f"{findings_text}\n\n"
-                "### 🎯 ACTION DIRECTIVE FOR RESOLUTION TRACKER:\n"
-                "Evaluate whether the new commits in this update address each of the prior items tracked above.\n"
-                "For EACH tracked item:\n"
-                "- If addressed/fixed by the new commits: include an entry in 'resolutions' with "
-                "status='RESOLVED', category='CRITICAL'|'SUGGESTION'|'RISK', item_description='...', and concrete evidence from the new diff.\n"
-                "- If not fixed: include an entry with status='UNRESOLVED' and evidence explaining why the issue persists."
-            )
-
-        review_round = int(raw.get("review_round_number") or 1)
-        if review_round > 2:
-            parts.append(
-                f"\n### 🛡️ LATE-ROUND BLOCKER NARROWING ACTIVE (Round {review_round})\n"
-                f"This PR is in iteration round {review_round} (> 2). To prevent review fatigue and moving goalposts, "
-                "late-round blocker narrowing is ACTIVE (supersedes Section 3b `minor_suggestions` rules for this turn):\n"
-                "- Do NOT report minor suggestions, style preferences, or cosmetic nits. You MUST leave 'minor_suggestions' as an empty list ([]).\n"
-                "- Focus strictly on verifying prior item resolutions, critical correctness bugs, security vulnerabilities, or contract regressions.\n"
-                "- If all prior findings are resolved, all 5 scorecard dimensions are PASS/N/A, and zero new critical blockers or unverified claims exist, set verdict to 'APPROVE'."
-            )
-
     from webhook_agent.core.commands import has_review_slash_command
+    from webhook_agent.core.policy import FORMAL_REVIEW_EVENTS
 
     is_pr_context = bool(
         raw.get("pull_request") is not None
@@ -509,9 +464,120 @@ def build_transient_turn_content(event_data: dict[str, Any]) -> str:
         )
     )
     has_comment_review_intent = is_pr_context and has_review_slash_command(comment_body)
-    if (
-        is_pr_context and canonical in ("pull_request.opened", "pull_request.synchronize")
-    ) or has_comment_review_intent:
+    is_formal_audit_turn = (
+        is_pr_context and canonical in FORMAL_REVIEW_EVENTS
+    ) or has_comment_review_intent
+
+    # Include pre-fetched prior review findings if available.
+    # Formal audit turns receive a decoupled actionable checklist for SyncReviewResponse;
+    # conversational discussion turns receive verdict, scorecard, and unverified claim summaries.
+    if "previous_bot_reviews" in raw or "prior_actionable_findings" in raw:
+        from webhook_agent.review.metadata import (
+            format_findings_for_agent,
+            format_prior_reviews_for_discussion,
+            get_actionable_findings,
+        )
+
+        findings = raw.get("prior_actionable_findings")
+        if findings is None and "previous_bot_reviews" in raw:
+            findings = get_actionable_findings(raw["previous_bot_reviews"])
+
+        if is_formal_audit_turn:
+            has_prior_items = (
+                bool(findings)
+                or raw.get("prior_reviews_had_findings", False)
+                or raw.get("prior_reviews_had_request_changes", False)
+            )
+
+            if not has_prior_items:
+                parts.append(
+                    "\n### 📋 Pre-Fetched Prior Review Status\n"
+                    "Previous reviews on this PR identified 0 actionable critical issues, suggestions, or risks (clean pass or approved).\n\n"
+                    "NOTE ON RESOLUTION TRACKER: You MUST leave 'resolutions' as an empty list ([]) "
+                    "in SyncReviewResponse. Do NOT invent or backfill resolved items."
+                )
+            else:
+                findings_text = format_findings_for_agent(findings or [])
+                parts.append(
+                    f"\n### 📋 Pre-Fetched Prior Review Findings to Verify\n"
+                    f"{findings_text}\n\n"
+                    "### 🎯 ACTION DIRECTIVE FOR RESOLUTION TRACKER:\n"
+                    "Evaluate whether the new commits in this update address each of the prior items tracked above.\n"
+                    "For EACH tracked item:\n"
+                    "- If addressed/fixed by the new commits: include an entry in 'resolutions' with "
+                    "status='RESOLVED', category='CRITICAL'|'SUGGESTION'|'RISK', item_description='...', and concrete evidence from the new diff.\n"
+                    "- If not fixed: include an entry with status='UNRESOLVED' and evidence explaining why the issue persists."
+                )
+
+            review_round = int(raw.get("review_round_number") or 1)
+            if review_round > 2:
+                parts.append(
+                    f"\n### 🛡️ LATE-ROUND BLOCKER NARROWING ACTIVE (Round {review_round})\n"
+                    f"This PR is in iteration round {review_round} (> 2). To prevent review fatigue and moving goalposts, "
+                    "late-round blocker narrowing is ACTIVE (supersedes Section 3b `minor_suggestions` rules for this turn):\n"
+                    "- Do NOT report minor suggestions, style preferences, or cosmetic nits. You MUST leave 'minor_suggestions' as an empty list ([]).\n"
+                    "- Focus strictly on verifying prior item resolutions, critical correctness bugs, security vulnerabilities, or contract regressions.\n"
+                    "- If all prior findings are resolved, all 5 scorecard dimensions are PASS/N/A, and zero new critical blockers or unverified claims exist, set verdict to 'APPROVE'."
+                )
+        else:
+            discussion_summary = format_prior_reviews_for_discussion(
+                str(raw.get("previous_bot_reviews") or ""),
+                fallback_findings=findings,
+            )
+            parts.append(
+                f"\n### 💬 Prior Bot Review Context (For Discussion Only)\n{discussion_summary}"
+            )
+
+    if is_formal_audit_turn:
+        if "pr_diff" in raw:
+            try:
+                from pathlib import Path
+
+                from webhook_agent.analysis.diff_filter import classify_diff_changes
+
+                ws_root_val = event_data.get("workspace_path") or event_data.get("repo_root")
+                if not ws_root_val:
+                    try:
+                        from webhook_agent.environment.context import get_active_environment
+
+                        active_env = get_active_environment()
+                        if active_env and getattr(active_env, "root", None):
+                            ws_root_val = str(active_env.root)
+                    except Exception:
+                        ws_root_val = None
+
+                doc_files = list(raw.get("changed_files") or [])
+                doc_class = classify_diff_changes(
+                    doc_files,
+                    str(raw.get("pr_diff") or ""),
+                    repo_root=Path(str(ws_root_val)) if ws_root_val else None,
+                )
+                if doc_files and (doc_class.has_doc_changes or doc_class.comment_only_code_files):
+                    doc_lines = ["\n### 📝 Documentation & Comment Scope Guidance"]
+                    if doc_class.is_non_functional_only:
+                        doc_lines.append(
+                            "- **Non-Functional Diff Only**: This PR edits documentation and/or source comments only — zero executable runtime code changed."
+                        )
+                    if doc_class.prose_files:
+                        doc_lines.append(
+                            f"- **Prose Documentation Edited (`{', '.join(doc_class.prose_files)}`)**: Fact-check concrete technical claims (byte/size limits, log formats, hook events, parser syntax, CLI flags, JSON return keys, error handling) against the actual repository implementation using `read_file`/`search_files`."
+                        )
+                    elif doc_class.has_doc_changes:
+                        doc_lines.append(
+                            "- **Docstrings / JSDoc / Comments Edited**: Verify updated parameter, return, and behavioral descriptions against the implementation they document."
+                        )
+                    if doc_class.comment_only_code_files:
+                        doc_lines.append(
+                            f"- **Comment-Only Source File(s) (`{', '.join(doc_class.comment_only_code_files)}`)**: Only comments, docstrings, or JSDoc blocks changed here. Do NOT flag untouched pre-existing runtime logic visible in hunk context lines as PR findings or risks."
+                        )
+                    if doc_class.is_non_functional_only:
+                        doc_lines.append(
+                            "- For `risks_and_edge_cases`, record doc/comment maintenance assumptions (e.g., keeping documented caps, log formats, or hooks in sync with code) rather than reviewing untouched runtime behavior."
+                        )
+                    parts.append("\n".join(doc_lines))
+            except Exception as doc_err:
+                logger.debug("Could not classify documentation/comment diff scope: %s", doc_err)
+
         is_sync_turn = canonical == "pull_request.synchronize" or raw.get("action") == "synchronize"
         if is_sync_turn and int(raw.get("review_round_number") or 1) > 2:
             minor_guidance = "respecting Late-Round Blocker Narrowing (`[]`) as round > 2 is active"

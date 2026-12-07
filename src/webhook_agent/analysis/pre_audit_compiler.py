@@ -301,10 +301,21 @@ def compile_pre_audit_dossier(
         if repo_root_path is None:
             return None, None, None
         try:
+            from webhook_agent.analysis.diff_filter import classify_diff_changes
+
+            diff_class = classify_diff_changes(
+                changed_files,
+                pr_diff_text,
+                repo_root=repo_root_path,
+            )
             test_analyzer = TestImpactAnalyzer(repo_root=repo_root_path)
-            report = test_analyzer.analyze(changed_files)
+            report = test_analyzer.analyze(changed_files, diff_text=pr_diff_text or None)
             diff_pct, _ = run_diff_coverage(diff_text=pr_diff_text, repo_root=repo_root_path)
-            item = evaluate_test_coverage_integrity(report, diff_coverage_pct=diff_pct)
+            item = evaluate_test_coverage_integrity(
+                report,
+                diff_coverage_pct=diff_pct,
+                is_docs_or_config_only=diff_class.is_non_functional_only,
+            )
             return report, diff_pct, item
         except Exception as e:
             logger.warning("Test coverage analysis encountered error: %s", e)

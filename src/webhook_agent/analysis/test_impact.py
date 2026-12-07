@@ -10,8 +10,9 @@ from __future__ import annotations
 import ast
 import contextlib
 import logging
+import re
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -185,6 +186,124 @@ class TestVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
+def _camel_to_snake(name: str) -> str:
+    """Convert CamelCase/PascalCase module stems to snake_case (e.g. RemoteMCP -> remote_mcp)."""
+    s1 = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", name)
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1).lower()
+
+
+def _collect_decorator_starts(tree: ast.AST) -> dict[tuple[str, int], int]:
+    """Map (func_name, def_lineno) to its earliest decorator line (or def_lineno)."""
+    starts: dict[tuple[str, int], int] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            earliest = min(
+                (getattr(dec, "lineno", node.lineno) for dec in node.decorator_list),
+                default=node.lineno,
+            )
+            starts[(node.name, node.lineno)] = min(earliest, node.lineno)
+    return starts
+
+
+def _extract_direct_callee_names(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """Collect symbol names referenced inside a function body without descending into nested defs."""
+    referenced: set[str] = set()
+    stack: list[ast.AST] = list(func_node.body)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(cur, ast.Name) and isinstance(cur.ctx, ast.Load):
+            referenced.add(cur.id)
+        elif isinstance(cur, ast.Attribute) and isinstance(cur.ctx, ast.Load):
+            referenced.add(cur.attr)
+        stack.extend(ast.iter_child_nodes(cur))
+    return referenced
+
+
+def _propagate_indirect_helper_coverage(
+    tree: ast.AST,
+    unique_sigs: list[SignatureSpec],
+    all_covs: dict[str, SymbolTestCoverage],
+) -> None:
+    """Attribute nested closures and private intra-module helpers called by covered symbols."""
+    if not unique_sigs:
+        return
+
+    callees_by_loc: dict[tuple[str, int], set[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            callees_by_loc[(node.name, node.lineno)] = _extract_direct_callee_names(node)
+
+    sigs_by_name: dict[str, list[SignatureSpec]] = {}
+    for sig in unique_sigs:
+        sigs_by_name.setdefault(sig.symbol_name, []).append(sig)
+
+    callers_of: dict[str, list[SignatureSpec]] = {sig.qualname: [] for sig in unique_sigs}
+    # Map enclosing parent -> nested symbol (e.g. control_lovense_toy -> <locals>._run_delayed)
+    for child in unique_sigs:
+        best_parent: SignatureSpec | None = None
+        best_span = float("inf")
+        child_end = child.end_line or child.line_number
+        for parent in unique_sigs:
+            if parent.qualname == child.qualname:
+                continue
+            parent_end = parent.end_line or parent.line_number
+            if parent.line_number <= child.line_number and child_end <= parent_end:
+                span = parent_end - parent.line_number
+                if span < best_span:
+                    best_span = span
+                    best_parent = parent
+        if best_parent is not None:
+            callers_of[child.qualname].append(best_parent)
+
+    for caller in unique_sigs:
+        callee_names = callees_by_loc.get((caller.symbol_name, caller.line_number), set())
+        for cname in callee_names:
+            for target in sigs_by_name.get(cname, []):
+                if target.qualname != caller.qualname and caller not in callers_of[target.qualname]:
+                    callers_of[target.qualname].append(caller)
+
+    changed = True
+    while changed:
+        changed = False
+        for sig in unique_sigs:
+            cov = all_covs.get(sig.qualname)
+            if cov is None or cov.status != TestCoverageStatus.UNCOVERED:
+                continue
+            is_nested = ".<locals>." in sig.qualname
+            is_private_helper = sig.symbol_name.startswith("_") and not (
+                sig.symbol_name.startswith("__") and sig.symbol_name.endswith("__")
+            )
+            if not (is_nested or is_private_helper):
+                continue
+
+            for caller in callers_of.get(sig.qualname, []):
+                caller_cov = all_covs.get(caller.qualname)
+                if caller_cov is None:
+                    continue
+                if caller_cov.status == TestCoverageStatus.COVERED and caller_cov.covering_tests:
+                    all_covs[sig.qualname] = replace(
+                        cov,
+                        status=TestCoverageStatus.COVERED,
+                        covering_tests=[
+                            f"{tc} (via {caller.symbol_name})"
+                            for tc in caller_cov.covering_tests[:3]
+                        ],
+                        suggested_stub=None,
+                    )
+                    changed = True
+                    break
+                if caller_cov.status == TestCoverageStatus.TEST_MODIFIED:
+                    all_covs[sig.qualname] = replace(
+                        cov,
+                        status=TestCoverageStatus.TEST_MODIFIED,
+                        suggested_stub=None,
+                    )
+                    changed = True
+                    break
+
+
 class TestImpactAnalyzer:
     """Analyzes test coverage impact for symbols in modified files."""
 
@@ -194,12 +313,32 @@ class TestImpactAnalyzer:
         self.repo_root = Path(repo_root).resolve() if repo_root else Path.cwd().resolve()
         self._test_cache: dict[str, dict[str, set[str]]] = {}
 
-    def analyze(self, changed_files: list[str]) -> TestImpactReport:
-        """Analyze test coverage for all modified symbols across changed files."""
+    def analyze(
+        self,
+        changed_files: list[str],
+        diff_text: str | None = None,
+    ) -> TestImpactReport:
+        """Analyze test coverage for modified callable symbols across changed files.
+
+        When ``diff_text`` is provided, Python files whose hunks appear in the diff
+        restrict symbol analysis strictly to functions, methods, and decorators whose
+        line span overlaps changed non-comment, non-docstring lines. When a Python
+        file's diff touches only comments or docstrings, no symbols are flagged.
+        """
+        from webhook_agent.analysis.diff_filter import (
+            _strip_side_prefix,
+            extract_python_changed_executable_lines,
+        )
+
         modified_sources = [
             f for f in changed_files if f.endswith(".py") and not self._is_test_file(f)
         ]
         modified_tests = [f for f in changed_files if f.endswith(".py") and self._is_test_file(f)]
+        exec_lines_by_file = (
+            extract_python_changed_executable_lines(diff_text, repo_root=self.repo_root)
+            if diff_text
+            else {}
+        )
 
         coverages: list[SymbolTestCoverage] = []
 
@@ -207,6 +346,13 @@ class TestImpactAnalyzer:
             full_src_path = self.repo_root / src_file
             if not full_src_path.exists():
                 continue
+
+            norm_src = _strip_side_prefix(src_file)
+            changed_exec_lines: set[int] | None = None
+            if diff_text is not None and norm_src in exec_lines_by_file:
+                changed_exec_lines = exec_lines_by_file[norm_src]
+                if not changed_exec_lines:
+                    continue
 
             try:
                 content = full_src_path.read_text(encoding="utf-8")
@@ -218,16 +364,44 @@ class TestImpactAnalyzer:
             visitor = SymbolDefinitionVisitor(file_path=src_file)
             visitor.visit(tree)
 
+            decorator_starts = _collect_decorator_starts(tree)
             candidate_tests = self._find_candidate_test_files(src_file)
 
+            seen_sig_ids: set[int] = set()
+            unique_sigs: list[SignatureSpec] = []
             for _qual, sig in visitor.signatures.items():
-                cov = self._inspect_symbol_coverage(
+                if id(sig) in seen_sig_ids:
+                    continue
+                seen_sig_ids.add(id(sig))
+                unique_sigs.append(sig)
+
+            all_covs: dict[str, SymbolTestCoverage] = {}
+            target_qualnames: set[str] = set()
+            for sig in unique_sigs:
+                start_ln = decorator_starts.get((sig.symbol_name, sig.line_number), sig.line_number)
+                end_ln = sig.end_line or sig.line_number
+                if changed_exec_lines is None or any(
+                    start_ln <= ln <= end_ln for ln in changed_exec_lines
+                ):
+                    target_qualnames.add(sig.qualname)
+
+            if not target_qualnames:
+                continue
+
+            # Inspect all unique symbols once so tested callers can attribute nested/private helpers
+            for sig in unique_sigs:
+                all_covs[sig.qualname] = self._inspect_symbol_coverage(
                     sig=sig,
                     src_file=src_file,
                     candidate_test_files=candidate_tests,
                     modified_tests=modified_tests,
                 )
-                coverages.append(cov)
+
+            _propagate_indirect_helper_coverage(tree, unique_sigs, all_covs)
+
+            for sig in unique_sigs:
+                if sig.qualname in target_qualnames:
+                    coverages.append(all_covs[sig.qualname])
 
         mod_symbols = {c.symbol_name for c in coverages}
         from webhook_agent.analysis.tautology_scanner import TautologyScanner
@@ -248,50 +422,75 @@ class TestImpactAnalyzer:
     def _is_test_file(self, file_path: str) -> bool:
         """Check whether a file path belongs to the test suite."""
         p = Path(file_path)
-        return "tests" in p.parts or p.name.startswith("test_") or p.name.endswith("_test.py")
+        return (
+            any(part in ("test", "tests") for part in p.parts)
+            or p.name.startswith("test_")
+            or p.name.endswith("_test.py")
+        )
 
     def _find_candidate_test_files(self, src_file: str) -> list[str]:
         """Find candidate test files corresponding to a source file by convention."""
         src_path = Path(src_file)
         stem = src_path.stem
+        snake_stem = _camel_to_snake(stem)
+        stem_variants = list(dict.fromkeys([stem, snake_stem, stem.lower()]))
+        target_filenames = list(
+            dict.fromkeys(name for s in stem_variants for name in (f"test_{s}.py", f"{s}_test.py"))
+        )
+        lower_targets = {name.lower() for name in target_filenames}
         candidates: list[str] = []
 
-        exact_name = f"test_{stem}.py"
+        def _add_if_exists(rel_candidate: Path) -> None:
+            if (self.repo_root / rel_candidate).is_file():
+                rel_str = str(rel_candidate)
+                if rel_str not in candidates:
+                    candidates.append(rel_str)
 
-        # 1. Check mirrored path under tests/unit/
         rel_parts = list(src_path.parts)
         if rel_parts and rel_parts[0] in ("src", "lib"):
             rel_parts = rel_parts[1:]
 
-        # Check domain-mirrored path (stripping top package e.g. webhook_agent/models -> tests/unit/models)
-        if rel_parts and rel_parts[0] == "webhook_agent":
-            sub_parts = rel_parts[1:]
-            domain_dir = Path("tests/unit").joinpath(*sub_parts[:-1])
-            domain_file = domain_dir / exact_name
-            if (self.repo_root / domain_file).exists():
-                candidates.append(str(domain_file))
+        # 1. Check mirrored & root paths under both tests/ and test/ (singular & plural)
+        for test_root_name in ("tests/unit", "tests", "test/unit", "test"):
+            test_root = Path(test_root_name)
+            if rel_parts and rel_parts[0] == "webhook_agent":
+                sub_parts = rel_parts[1:]
+                for filename in target_filenames:
+                    _add_if_exists(test_root.joinpath(*sub_parts[:-1]) / filename)
+            for filename in target_filenames:
+                _add_if_exists(test_root.joinpath(*rel_parts[:-1]) / filename)
+                _add_if_exists(test_root / filename)
 
-        mirrored_dir = Path("tests/unit").joinpath(*rel_parts[:-1])
-        mirrored_file = mirrored_dir / exact_name
-        if (self.repo_root / mirrored_file).exists() and str(mirrored_file) not in candidates:
-            candidates.append(str(mirrored_file))
+        # Also check colocated test files in the same directory as the source file
+        for filename in target_filenames:
+            _add_if_exists(src_path.parent / filename)
 
-        # 2. Check root tests/unit/
-        unit_root_path = Path("tests/unit") / exact_name
-        if (self.repo_root / unit_root_path).exists() and str(unit_root_path) not in candidates:
-            candidates.append(str(unit_root_path))
-
-        # 3. Glob match if neither exists
+        # 2. Recursive case-insensitive search under tests/ and test/ if nothing matched directly
         if not candidates:
-            tests_dir = self.repo_root / "tests"
-            if tests_dir.exists():
-                for match in tests_dir.rglob(exact_name):
+            skip_dirs = {".git", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache"}
+            split_pattern = re.compile(rf"^test_{re.escape(snake_stem)}(?:_.*)?\.py$")
+            split_matches: list[str] = []
+
+            for root_name in ("tests", "test"):
+                search_root = self.repo_root / root_name
+                if not search_root.is_dir():
+                    continue
+                for match in sorted(search_root.rglob("*.py")):
+                    if any(part in skip_dirs for part in match.parts):
+                        continue
                     try:
                         rel = str(match.relative_to(self.repo_root))
+                    except ValueError:
+                        continue
+                    lower_name = match.name.lower()
+                    if lower_name in lower_targets:
                         if rel not in candidates:
                             candidates.append(rel)
-                    except ValueError:
-                        pass
+                    elif split_pattern.match(lower_name) and rel not in split_matches:
+                        split_matches.append(rel)
+
+            if not candidates and split_matches:
+                candidates.extend(split_matches[:10])
 
         return candidates
 
