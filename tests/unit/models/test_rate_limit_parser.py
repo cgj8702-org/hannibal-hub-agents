@@ -1,11 +1,14 @@
 """Unit tests for rate limit parser, TPM sorting, and dual-tier registries."""
 
+import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from dev import model_sync
 from dev.model_sync import is_eligible_registry_model
 from dev.rate_limit_parser import (
     MODEL_MAPPING,
@@ -221,3 +224,113 @@ def test_gemini4_mapping_and_chronological_pdf_ordering(tmp_path: Path) -> None:
     old_key = _parse_pdf_timestamp("10/26/26, 5:43 PM Rate Limit | Google AI Studio", old_pdf)
     new_key = _parse_pdf_timestamp("12/4/26, 8:16 PM Rate Limit | Google AI Studio", new_pdf)
     assert new_key > old_key
+
+
+def test_fetch_model_registry_preserves_zero_quota_tiers_and_avoids_churn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """fetch_model_registry must not re-add 0-quota tiers stripped by rate_limit_parser."""
+    src_reg = tmp_path / "src" / "webhook_agent" / "assets" / "registries" / "gemini_models.json"
+    mirror_reg = tmp_path / "assets" / "registries" / "gemini_models.json"
+    src_reg.parent.mkdir(parents=True)
+    mirror_reg.parent.mkdir(parents=True)
+
+    initial = {
+        "models": [
+            {
+                "name": "models/gemini-4-neon",
+                "version": "3.0",
+                "display_name": "Gemini 4 Neon",
+                "description": "Gemini 4 Neon",
+                "input_token_limit": 1048576,
+                "output_token_limit": 65536,
+                "supported_actions": ["generateContent"],
+                "accessible_tiers": ["paid"],
+                "rate_limits": {
+                    "free": {"rpm": 0, "tpm": 0, "rpd": 0.0},
+                    "paid": {"rpm": 1000, "tpm": 2000000, "rpd": 1000000.0},
+                },
+            }
+        ],
+        "updated_at": "2026-12-04T00:00:00+00:00",
+    }
+    serialized = json.dumps(initial, indent=2)
+    src_reg.write_text(serialized, encoding="utf-8")
+    mirror_reg.write_text(serialized, encoding="utf-8")
+
+    fake_model = SimpleNamespace(
+        name="models/gemini-4-neon",
+        version="3.0",
+        display_name="Gemini 4 Neon",
+        description="Gemini 4 Neon",
+        input_token_limit=1048576,
+        output_token_limit=65536,
+        supported_actions=["generateContent"],
+    )
+
+    class _FakeClient:
+        def __init__(self, api_key: str) -> None:
+            self.models = SimpleNamespace(list=lambda: [fake_model])
+
+    monkeypatch.setattr(model_sync, "TARGET_REGISTRY", str(src_reg))
+    monkeypatch.setattr(model_sync, "MIRROR_REGISTRY", str(mirror_reg))
+    monkeypatch.setattr(model_sync, "_load_env_if_present", lambda: None)
+    monkeypatch.setattr(model_sync, "genai", SimpleNamespace(Client=_FakeClient))
+    monkeypatch.setenv("WEBHOOK_FREE_KEY", "fake-free-key")
+    monkeypatch.setenv("WEBHOOK_PAID_KEY", "fake-paid-key")
+
+    ok = asyncio.run(model_sync.fetch_model_registry())
+    assert ok is True
+    assert (
+        json.loads(src_reg.read_text(encoding="utf-8"))["updated_at"] == "2026-12-04T00:00:00+00:00"
+    )
+
+
+def test_fetch_model_registry_aborts_on_partial_tier_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """fetch_model_registry must return False and preserve existing registry when a tier API call fails."""
+    src_reg = tmp_path / "gemini_models.json"
+    initial = {"models": [{"name": "models/gemini-3.5-flash"}], "updated_at": "2026-12-04T00:00:00"}
+    src_reg.write_text(json.dumps(initial, indent=2), encoding="utf-8")
+
+    class _FailingClient:
+        def __init__(self, api_key: str) -> None:
+            self.api_key = api_key
+            self.models = SimpleNamespace(list=self._list)
+
+        def _list(self) -> list[Any]:
+            if self.api_key == "fake-free-key":
+                raise RuntimeError("transient 503")
+            return []
+
+    monkeypatch.setattr(model_sync, "TARGET_REGISTRY", str(src_reg))
+    monkeypatch.setattr(model_sync, "MIRROR_REGISTRY", str(src_reg))
+    monkeypatch.setattr(model_sync, "_load_env_if_present", lambda: None)
+    monkeypatch.setattr(model_sync, "genai", SimpleNamespace(Client=_FailingClient))
+    monkeypatch.setenv("WEBHOOK_FREE_KEY", "fake-free-key")
+    monkeypatch.setenv("WEBHOOK_PAID_KEY", "fake-paid-key")
+
+    ok = asyncio.run(model_sync.fetch_model_registry())
+    assert ok is False
+    assert json.loads(src_reg.read_text(encoding="utf-8")) == initial
+
+
+def test_agents_model_sync_main_exits_nonzero_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Agents CLI entrypoint must exit non-zero when pipeline fails."""
+
+    async def _fail() -> bool:
+        return False
+
+    monkeypatch.setattr(model_sync, "_load_env_if_present", lambda: None)
+    monkeypatch.setattr(model_sync, "run_pipeline", _fail)
+    monkeypatch.setattr("sys.argv", ["model_sync.py", "pipeline"])
+
+    with pytest.raises(SystemExit) as exc_info:
+        model_sync.main()
+
+    assert exc_info.value.code == 1
