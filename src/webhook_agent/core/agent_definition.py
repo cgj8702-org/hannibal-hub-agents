@@ -49,6 +49,7 @@ from webhook_agent.core.session_service import BoundedSessionService
 from webhook_agent.github.bot_identity import _is_bot_event
 from webhook_agent.models.model_chain import (
     _DEPLETED_MODEL_REGISTRY,
+    _is_non_retryable_client_error,
     get_active_model,
     get_model_chain,
     is_gemini_3_plus,
@@ -262,6 +263,14 @@ class WebhookAgent:
         estimated_tokens: int | None = None,
     ) -> str | None:
         """Rotate API key on quota exhaustion if possible, else cascade to the next model."""
+        if error is not None and _is_non_retryable_client_error(error):
+            logger.warning(
+                "Aborting model failover cleanly without depleting %s after non-retryable client error: %s",
+                self._current_model_name,
+                error,
+            )
+            return None
+
         if error is not None and _is_quota_exceeded_error(error) and self.rotate_api_key():
             logger.info(
                 "🔄 Rotated active API key for model %s; skipping global model depletion",

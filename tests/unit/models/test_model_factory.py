@@ -403,3 +403,46 @@ async def test_rate_limited_gemini_does_not_call_get_active_model_eagerly(
     llm_request.model = None
     chunks2 = [chunk async for chunk in model.generate_content_async(llm_request)]
     assert len(chunks2) == 1
+
+
+@pytest.mark.anyio
+async def test_rate_limited_gemini_skips_depletion_on_spend_cap_403(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Project-wide 403 spend-cap ClientError must not call firestore_depleted_registry.mark_depleted."""
+    from collections.abc import AsyncGenerator
+    from typing import Any
+    from unittest.mock import MagicMock, patch
+
+    from google.genai.errors import ClientError
+
+    model = RateLimitedGemini(model="gemini-3.5-flash", client_kwargs={"api_key": "test_key"})
+
+    async def failing_super_gen(*_args: Any, **_kwargs: Any) -> AsyncGenerator[Any]:
+        if False:
+            yield None
+        raise ClientError(
+            403,
+            {
+                "error": {
+                    "code": 403,
+                    "message": "Spend cap breached (quota exceeded) for project: projects/1036232021761",
+                    "status": "PERMISSION_DENIED",
+                }
+            },
+            None,
+        )
+
+    monkeypatch.setattr(Gemini, "generate_content_async", failing_super_gen)
+    llm_request = MagicMock()
+    llm_request.model = "gemini-3.5-flash"
+    llm_request.contents = ["hello"]
+    llm_request._rate_limit_checked = True
+
+    with patch(
+        "webhook_agent.models.depleted_registry.firestore_depleted_registry.mark_depleted"
+    ) as mock_mark_dep:
+        with pytest.raises(ClientError):
+            _ = [chunk async for chunk in model.generate_content_async(llm_request)]
+
+    mock_mark_dep.assert_not_called()

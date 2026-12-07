@@ -4061,3 +4061,144 @@ def test_pre_inference_circuit_breaker_exhaustion_saves_full_checkpoint_before_r
     assert len(results) == 1
     assert results[0].success is False
     assert "all candidate models depleted" in results[0].detail.lower()
+
+
+def test_spend_cap_403_fails_fast_without_depletion_or_rate_limit() -> None:
+    """403 spend-cap ClientError must raise immediately without cascading or poisoning checkpoints."""
+    from google.genai.errors import ClientError
+
+    mock_agent = _make_mock_execution_agent()
+    err_403 = ClientError(
+        403,
+        {
+            "error": {
+                "code": 403,
+                "message": "Spend cap breached for project: projects/1036232021761",
+                "status": "PERMISSION_DENIED",
+            }
+        },
+        None,
+    )
+
+    with (
+        patch("webhook_agent.core.execution._resolve_tier", return_value="paid"),
+        patch("webhook_agent.core.execution.get_active_api_key", return_value="same-key"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value=None,
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_rate_limited"
+        ) as mock_mark_rl,
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_failed"
+        ) as mock_mark_failed,
+        patch(
+            "webhook_agent.core.execution._execute_adk_runner",
+            side_effect=err_403,
+        ),
+    ):
+        with pytest.raises(ClientError):
+            execute_agent_event(
+                agent=mock_agent,
+                event_data=_make_pr_audit_event(),
+                gh_client=MagicMock(),
+                trace_id="trace-403-fail-fast",
+            )
+
+    mock_agent._advance_model_chain.assert_not_called()
+    mock_mark_rl.assert_not_called()
+    mock_mark_failed.assert_not_called()
+
+
+def test_resumed_checkpoint_closes_out_on_terminal_non_rate_limit_outcomes() -> None:
+    """Resumed checkpoints must transition out of rate_limited on fatal_error, abort, or unsubmitted review."""
+    from webhook_agent.core.cancellation import AbortAgentExecution
+
+    # 1. Fatal error on resumed checkpoint marks failed (prevents 60s retry loop)
+    mock_agent = _make_mock_execution_agent()
+    resumed_event = _make_pr_audit_event()
+    resumed_event["delivery_id"] = "resume-orig-1"
+    resumed_event["resumed_checkpoint"] = {"status": "rate_limited", "pr_number": 42}
+
+    with (
+        patch("webhook_agent.core.execution._resolve_tier", return_value="paid"),
+        patch("webhook_agent.core.execution.get_active_api_key", return_value="same-key"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value={"status": "rate_limited"},
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_failed"
+        ) as mock_mark_failed,
+        patch(
+            "webhook_agent.core.execution._execute_adk_runner",
+            side_effect=ValueError("non-transient crash"),
+        ),
+    ):
+        with pytest.raises(ValueError, match="non-transient crash"):
+            execute_agent_event(
+                agent=mock_agent,
+                event_data=dict(resumed_event),
+                gh_client=MagicMock(),
+                trace_id="trace-resumed-fatal",
+            )
+
+    mock_mark_failed.assert_called_once_with("owner/repo", 42, "sha-abc", "non-transient crash")
+
+    # 2. AbortAgentExecution on resumed checkpoint marks completed
+    with (
+        patch("webhook_agent.core.execution._resolve_tier", return_value="paid"),
+        patch("webhook_agent.core.execution.get_active_api_key", return_value="same-key"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value={"status": "rate_limited"},
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_completed"
+        ) as mock_mark_done,
+        patch(
+            "webhook_agent.core.execution._execute_adk_runner",
+            side_effect=AbortAgentExecution("PR closed"),
+        ),
+    ):
+        execute_agent_event(
+            agent=mock_agent,
+            event_data=dict(resumed_event),
+            gh_client=MagicMock(),
+            trace_id="trace-resumed-abort",
+        )
+
+    mock_mark_done.assert_called_once_with("owner/repo", 42, "sha-abc")
+
+    # 3. Resumed audit finishing without writeback marks failed instead of staying rate_limited
+    async def _runner_no_writeback(*_args: Any, **kwargs: Any) -> None:
+        kwargs["emitted_texts"].append("plain text with no review structure")
+
+    with (
+        patch("webhook_agent.core.execution._resolve_tier", return_value="paid"),
+        patch("webhook_agent.core.execution.get_active_api_key", return_value="same-key"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.get_checkpoint",
+            return_value={"status": "rate_limited"},
+        ),
+        patch("webhook_agent.core.execution.review_checkpoint_manager.save_checkpoint"),
+        patch(
+            "webhook_agent.core.execution.review_checkpoint_manager.mark_failed"
+        ) as mock_mark_failed_2,
+        patch(
+            "webhook_agent.core.execution._execute_adk_runner",
+            side_effect=_runner_no_writeback,
+        ),
+    ):
+        execute_agent_event(
+            agent=mock_agent,
+            event_data=dict(resumed_event),
+            gh_client=MagicMock(),
+            trace_id="trace-resumed-no-submit",
+        )
+
+    mock_mark_failed_2.assert_called_once()

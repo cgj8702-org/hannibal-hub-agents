@@ -524,10 +524,12 @@ async def after_model_callback(
         if error_code is not None:
             response_fields["error_code"] = str(error_code)
         logger.debug(
-            "🧠 [Model Response] model=%s, thoughts_length=%d, response_length=%d",
+            "🧠 [Model Response] model=%s, thoughts_length=%d, response_length=%d, finish_reason=%s, error_code=%s",
             target_model,
             len(thoughts_content),
             len(response_text),
+            finish_reason,
+            error_code,
             extra={"json_fields": response_fields},
         )
 

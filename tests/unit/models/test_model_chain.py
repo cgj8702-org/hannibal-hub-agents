@@ -411,3 +411,45 @@ def test_free_tier_code_reviews_route_to_flash_reasoning_and_docs_stay_lite(
         side_effect=lambda m, **kwargs: m == "gemini-3.7-flash",
     ):
         assert _select_model_for_event(code_pr) == "gemini-3.6-flash"
+
+
+def test_is_transient_error_rejects_non_retryable_client_errors() -> None:
+    """403 spend-cap / 400 / 401 ClientErrors must never be classified as transient; 429 stays transient."""
+    from google.genai.errors import ClientError
+
+    from webhook_agent.models.model_chain import _is_non_retryable_client_error
+
+    err_429 = ClientError(
+        429,
+        {"error": {"code": 429, "message": "Quota exceeded", "status": "RESOURCE_EXHAUSTED"}},
+        None,
+    )
+    assert _is_non_retryable_client_error(err_429) is False
+    assert _is_transient_error(err_429) is True
+
+    err_403_spend_cap = ClientError(
+        403,
+        {
+            "error": {
+                "code": 403,
+                "message": "Spend cap breached for project: projects/1036232021761 for service: generativelanguage.googleapis.com",
+                "status": "PERMISSION_DENIED",
+            }
+        },
+        None,
+    )
+    assert _is_non_retryable_client_error(err_403_spend_cap) is True
+    assert _is_transient_error(err_403_spend_cap) is False
+
+    err_400 = ClientError(
+        400,
+        {"error": {"code": 400, "message": "API key not valid", "status": "INVALID_ARGUMENT"}},
+        None,
+    )
+    assert _is_non_retryable_client_error(err_400) is True
+    assert _is_transient_error(err_400) is False
+
+    wrapped = RuntimeError("Dynamic node code_auditor failed")
+    wrapped.__cause__ = err_403_spend_cap
+    assert _is_non_retryable_client_error(wrapped) is True
+    assert _is_transient_error(wrapped) is False

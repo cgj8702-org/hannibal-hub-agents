@@ -431,3 +431,74 @@ def test_tier1_marks_stale_resumed_checkpoint_completed(monkeypatch):
 
         assert status == Tier1Status.TERMINAL
         mock_mark_done.assert_called_once_with("owner/repo", 211, "sha-old")
+
+
+def test_tier1_closed_registry_completes_resumed_and_slash_bypasses_dup_gate(monkeypatch):
+    """In-memory closed registry closes resume checkpoints; explicit /review bypasses duplicate check."""
+    from webhook_agent.core.cancellation import pr_closed_registry
+
+    monkeypatch.setenv("ENABLE_AUTOMATIC_PR_REVIEWS", "1")
+    monkeypatch.setenv("REVIEW_WAIT_FOR_CI", "0")
+
+    pr_closed_registry.mark_closed("owner/repo", 212)
+    try:
+        closed_payload = {
+            "repository": {"full_name": "owner/repo"},
+            "canonical": "pull_request.synchronize",
+            "raw_payload": {
+                "pull_request": {
+                    "number": 212,
+                    "state": "open",
+                    "head": {"sha": "sha-closed-212"},
+                }
+            },
+        }
+        # Only triggers closed registry check when raw state isn't "open"
+        closed_payload["raw_payload"]["pull_request"]["state"] = ""
+        with patch(
+            "webhook_agent.state.review_checkpoint.review_checkpoint_manager.mark_completed"
+        ) as mock_mark_done:
+            status = handle_tier_1_programmatic(
+                MagicMock(), closed_payload, "pull_request.synchronize", "resume-orig-212"
+            )
+        assert status == Tier1Status.TERMINAL
+        mock_mark_done.assert_called_once_with("owner/repo", 212, "sha-closed-212")
+    finally:
+        pr_closed_registry.unmark_closed("owner/repo", 212)
+
+    # Explicit /review resumed checkpoint on an already-reviewed SHA must still advance
+    gh = MagicMock()
+    live_pr = MagicMock()
+    live_pr.state = "open"
+    live_pr.head.sha = "sha-reviewed-213"
+    gh.get_repo.return_value.get_pull.return_value = live_pr
+    slash_payload = {
+        "repository": {"full_name": "owner/repo"},
+        "canonical": "issue_comment.created",
+        "raw_payload": {
+            "pull_request": {
+                "number": 213,
+                "state": "open",
+                "head": {"sha": "sha-reviewed-213"},
+            },
+            "comment": {"body": "/review"},
+        },
+    }
+    with (
+        patch(
+            "webhook_agent.events.tier1_router.last_bot_review_sha",
+            return_value=(True, "sha-reviewed-213"),
+        ),
+        patch(
+            "webhook_agent.events.tier1_router.evaluate_dependency_fast_path",
+            return_value=False,
+        ),
+        patch(
+            "webhook_agent.state.review_checkpoint.review_checkpoint_manager.mark_completed"
+        ) as mock_mark_done,
+    ):
+        status = handle_tier_1_programmatic(
+            gh, slash_payload, "issue_comment.created", "resume-orig-213"
+        )
+    assert status == Tier1Status.ADVANCE
+    mock_mark_done.assert_not_called()

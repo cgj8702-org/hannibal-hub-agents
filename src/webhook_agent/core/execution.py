@@ -23,6 +23,7 @@ from webhook_agent.core.policy import Mode, resolve_event_policy
 from webhook_agent.environment import pr_workspace, use_environment
 from webhook_agent.models.model_chain import (
     _DEPLETED_MODEL_REGISTRY,
+    _is_non_retryable_client_error,
     _is_transient_error,
     _select_model_for_event,
 )
@@ -67,6 +68,8 @@ def _is_quota_exceeded_error(
     rate_details: dict[str, Any] | None = None,
 ) -> bool:
     """Return True if an exception indicates API key or model quota exhaustion."""
+    if _is_non_retryable_client_error(error):
+        return False
     if rate_details is not None and rate_details.get("quota_type") is not None:
         return True
     err_str = str(error).lower()
@@ -857,6 +860,10 @@ def execute_agent_event(
     fatal_error: Exception | None = None
     post_writeback_error = False
     short_circuited = False
+    is_resumed_run = bool(
+        event_data.get("resumed_checkpoint")
+        or str(event_data.get("delivery_id") or "").startswith("resume-")
+    )
 
     # Snapshot guard: the prefetched diff reflects the live PR head, which may have
     # moved past the commit this event targets. Auditing a mixed pair (diff from
@@ -1082,6 +1089,7 @@ def execute_agent_event(
         if policy.mode == Mode.FORMAL_AUDIT and pr_number and head_sha:
             delivery_id = str(event_data.get("delivery_id") or "")
             installation_id = event_data.get("installation_id")
+            prior_findings = raw.get("prior_actionable_findings")
             review_checkpoint_manager.save_checkpoint(
                 repo=repo_full_name,
                 pr_number=pr_number,
@@ -1096,6 +1104,21 @@ def execute_agent_event(
                 sender=sender_login,
                 comment_body=comment_body,
                 installation_id=installation_id,
+                base_sha=str(raw.get("base_sha") or event_data.get("base_sha") or ""),
+                previous_bot_reviews=str(raw.get("previous_bot_reviews") or ""),
+                review_round_number=(
+                    int(raw["review_round_number"])
+                    if isinstance(raw.get("review_round_number"), int)
+                    else None
+                ),
+                prior_reviews_had_request_changes=bool(
+                    raw.get("prior_reviews_had_request_changes")
+                ),
+                prior_reviews_had_findings=bool(raw.get("prior_reviews_had_findings")),
+                prior_actionable_findings=(
+                    prior_findings if isinstance(prior_findings, list) else None
+                ),
+                inline_code_context=str(raw.get("inline_code_context") or ""),
             )
 
         est_prompt_tokens = (len(base_prompt_text) // 4) if base_prompt_text else None
@@ -1321,6 +1344,10 @@ def execute_agent_event(
                     )
                     short_circuited = True
                     emitted_texts.clear()
+                    if is_resumed_run and pr_number and head_sha:
+                        review_checkpoint_manager.mark_completed(
+                            repo_full_name, pr_number, head_sha
+                        )
                     results.append(
                         ActionResult(
                             tool="skip_closed_pr",
@@ -1498,6 +1525,10 @@ def execute_agent_event(
                     break
 
         if fatal_error is not None:
+            if is_resumed_run and pr_number and head_sha:
+                review_checkpoint_manager.mark_failed(
+                    repo_full_name, pr_number, head_sha, str(fatal_error)
+                )
             raise fatal_error
 
         if circuit_breaker_exhausted or (last_error and _is_transient_error(last_error)):
@@ -1575,13 +1606,31 @@ def execute_agent_event(
         has_investigated = any(r.tool in {"read_file", "search_files", "list_dir"} for r in results)
         if policy.mode == Mode.FORMAL_AUDIT or is_comment_reconciliation:
             if has_review_action:
-                if pr_number and head_sha and any(_is_submitted_review_result(r) for r in results):
-                    review_checkpoint_manager.mark_completed(repo_full_name, pr_number, head_sha)
+                if pr_number and head_sha:
+                    if any(_is_submitted_review_result(r) for r in results):
+                        review_checkpoint_manager.mark_completed(
+                            repo_full_name, pr_number, head_sha
+                        )
+                    elif is_resumed_run:
+                        err_detail = next(
+                            (r.detail for r in results if not _is_submitted_review_result(r)),
+                            "Review action skipped without submission",
+                        )
+                        review_checkpoint_manager.mark_failed(
+                            repo_full_name, pr_number, head_sha, err_detail
+                        )
             elif is_code_audit and not has_investigated:
                 logger.warning(
                     "⚠️ [Investigation Gate] Code audit completed without any investigative tool calls (%s); suppressing ungrounded review writeback.",
                     trace_id[-4:],
                 )
+                if is_resumed_run and pr_number and head_sha:
+                    review_checkpoint_manager.mark_failed(
+                        repo_full_name,
+                        pr_number,
+                        head_sha,
+                        "Suppressed ungrounded review without repository investigation",
+                    )
             else:
                 from webhook_agent.core.commands import has_review_slash_command
 
@@ -1605,6 +1654,19 @@ def execute_agent_event(
                     is_pr=is_pr_context,
                     model_name=executed_model,
                 )
+                if (
+                    is_resumed_run
+                    and pr_number
+                    and head_sha
+                    and not any(_is_submitted_review_result(r) for r in results)
+                ):
+                    err_detail = next(
+                        (r.detail for r in results if not r.success),
+                        "Deterministic review did not complete submission",
+                    )
+                    review_checkpoint_manager.mark_failed(
+                        repo_full_name, pr_number, head_sha, err_detail
+                    )
         elif policy.mode != Mode.FORMAL_AUDIT and not is_comment_reconciliation:
             _post_conversational_reply(
                 gh_client=gh_client,

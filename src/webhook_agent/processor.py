@@ -633,6 +633,21 @@ class WebhookProcessor:
                 if not raw.get("base_sha") and resumed_checkpoint.get("base_sha"):
                     raw["base_sha"] = resumed_checkpoint["base_sha"]
                     payload["base_sha"] = resumed_checkpoint["base_sha"]
+                for ctx_key in (
+                    "previous_bot_reviews",
+                    "review_round_number",
+                    "prior_reviews_had_request_changes",
+                    "prior_reviews_had_findings",
+                    "prior_actionable_findings",
+                    "inline_code_context",
+                ):
+                    if ctx_key not in raw and resumed_checkpoint.get(ctx_key) not in (
+                        None,
+                        "",
+                        [],
+                        False,
+                    ):
+                        raw[ctx_key] = resumed_checkpoint[ctx_key]
                 if not payload.get("precompiled_dossier") and resumed_checkpoint.get(
                     "precompiled_dossier"
                 ):
@@ -689,6 +704,8 @@ class WebhookProcessor:
                         repo_name,
                         pr_number,
                     )
+                    if (resumed_checkpoint or str(delivery_id).startswith("resume-")) and head_sha:
+                        review_checkpoint_manager.mark_completed(repo_name, pr_num_int, head_sha)
                     return False
 
         # Guarded Eyes Reaction: only react once closed/merged PR and deduplication guardrails pass

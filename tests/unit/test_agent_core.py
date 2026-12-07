@@ -110,33 +110,21 @@ class TestAgentCoreRun:
 
     def test_mutations_disabled_by_policy(self, monkeypatch):
         """When ALLOW_AUTOMATED_MUTATIONS is 0 and not dry-run, mutations are blocked."""
-        # We use patch for the static constant since monkeypatch.setenv no longer works
-        with patch("webhook_agent.constants.ALLOW_AUTOMATED_MUTATIONS", "0"):
-            proc = self._make_processor(dry_run=False)
-            ev = {
-                "delivery_id": "test-004",
-                "event_name": "pull_request",
-                "action": "opened",
-                "canonical": "pull_request.opened",
-                "sender": {"login": "human"},
-                "repository": {"full_name": "owner/repo"},
-                "raw_payload": {"pull_request": {"number": 1}, "action": "opened"},
-            }
-            results = proc._run_agent(ev, "owner/repo")
-            # Check that at least one result shows mutations are disabled by policy
-            # (other tools may be executed first due to agent flow, but policy check
-            # should eventually produce results blocking mutations)
-            mutation_disabled_found = any(
-                "mutations are disabled" in r.detail.lower()
-                or "mutations disabled" in r.detail.lower()
-                for r in results
-            )
-            # Also check that results include at least one failure indicating policy blocking
-            policy_blocking = any(r.success is False for r in results)
-            assert mutation_disabled_found or policy_blocking, (
-                f"Expected to find mutations disabled or policy blocking in results, "
-                f"but got {len(results)} results: {[(r.tool, r.success, r.detail[:80]) for r in results]}"
-            )
+        monkeypatch.setenv("ALLOW_AUTOMATED_MUTATIONS", "0")
+        proc = self._make_processor(dry_run=False)
+        ev = {
+            "delivery_id": "test-004",
+            "event_name": "pull_request",
+            "action": "opened",
+            "canonical": "pull_request.opened",
+            "sender": {"login": "human"},
+            "repository": {"full_name": "owner/repo"},
+            "raw_payload": {"pull_request": {"number": 1}, "action": "opened"},
+        }
+        results = proc._run_agent(ev, "owner/repo")
+        assert len(results) == 1
+        assert results[0].success is False
+        assert "mutations are disabled" in results[0].detail.lower()
 
     def test_infer_canonical_from_event_data(self):
         """WebhookProcessor._run_agent still works when canonical is not explicitly set."""
@@ -303,6 +291,41 @@ class TestWebhookAgentModelChain:
 
         assert selected == chain
         assert selected.count("gemini-3.5-flash-lite") == 1
+
+
+def test_advance_model_chain_skips_depletion_on_spend_cap_client_error() -> None:
+    """Project-wide 403 PERMISSION_DENIED spend-cap errors must not poison depleted_models."""
+    from types import SimpleNamespace
+
+    from google.genai.errors import ClientError
+
+    import webhook_agent.core.agent_definition as module
+    from webhook_agent.core.agent_definition import WebhookAgent
+
+    agent = WebhookAgent.__new__(WebhookAgent)
+    agent._current_model_name = "gemini-3.5-flash"
+    agent._current_api_key = "test-key"
+    agent._attempted_model_names = {"gemini-3.5-flash"}
+    agent._model_chain = ["gemini-3.5-flash", "gemini-3.1-flash-lite"]
+    agent._chain_index = 0
+    agent._code_auditor = SimpleNamespace(model=None)
+
+    err_403 = ClientError(
+        403,
+        {
+            "error": {
+                "code": 403,
+                "message": "Spend cap breached for project: projects/1036232021761",
+                "status": "PERMISSION_DENIED",
+            }
+        },
+        None,
+    )
+    with patch.object(module._DEPLETED_MODEL_REGISTRY, "mark_depleted") as mock_mark_dep:
+        next_model = agent._advance_model_chain(error=err_403)
+
+    assert next_model is None
+    mock_mark_dep.assert_not_called()
 
 
 class TestDynamicModelRouting:

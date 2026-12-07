@@ -215,6 +215,7 @@ def handle_tier_1_programmatic(
     )
     pr_number = (raw.get("pull_request") or {}).get("number") or issue_data.get("number")
 
+    head_sha = (pr_data.get("head") or {}).get("sha", "") if isinstance(pr_data, dict) else ""
     pr_num_int: int | None = None
     has_slash_override = False
     if is_pr_event and pr_number is not None:
@@ -273,9 +274,8 @@ def handle_tier_1_programmatic(
                 repo_name,
                 pr_number,
             )
+            _complete_resumed_checkpoint(delivery_id, repo_name, pr_num_int, head_sha)
             return Tier1Status.TERMINAL
-
-    head_sha = (pr_data.get("head") or {}).get("sha", "") if isinstance(pr_data, dict) else ""
 
     # Automatic PR reviews gate: skip automatic reviews on PR lifecycle events unless enabled.
     # A slash-command override (``/review``) bypasses this gate entirely.
@@ -357,7 +357,7 @@ def handle_tier_1_programmatic(
                 _complete_resumed_checkpoint(delivery_id, repo_name, pr_num_int, head_sha)
                 return Tier1Status.TERMINAL
             already_reviewed, _ = last_bot_review_sha(live_pr, head_sha)
-            if already_reviewed:
+            if already_reviewed and not has_slash_override:
                 logger.info(
                     "Skipping duplicate bot review for %s#%s at head %s (already reviewed)",
                     repo_name,

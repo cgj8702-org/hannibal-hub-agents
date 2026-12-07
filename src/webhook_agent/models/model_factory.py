@@ -260,8 +260,10 @@ class RateLimitedGemini(Gemini):
                     from webhook_agent.models.depleted_registry import (
                         firestore_depleted_registry,
                     )
+                    from webhook_agent.models.model_chain import _is_non_retryable_client_error
 
-                    firestore_depleted_registry.mark_depleted(model_name, error=exc)
+                    if not _is_non_retryable_client_error(exc):
+                        firestore_depleted_registry.mark_depleted(model_name, error=exc)
                 except Exception as dep_err:
                     logger.debug("Failed to mark model '%s' as depleted: %s", model_name, dep_err)
 
