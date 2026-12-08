@@ -83,6 +83,11 @@ DEFAULT_EXCLUSION_KEYWORDS = [
     "deep-research",
     "banana",
     "omni",
+    "nano",
+    "genie",
+    "decision",
+    "latest",
+    "gemini-3.1-flash-lite-preview",
     "argon",
 ]
 

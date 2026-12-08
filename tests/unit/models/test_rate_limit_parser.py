@@ -334,3 +334,51 @@ def test_agents_model_sync_main_exits_nonzero_on_failure(
         model_sync.main()
 
     assert exc_info.value.code == 1
+
+
+def test_exclusion_keywords_block_unrated_aliases_and_non_text_pdf_rows() -> None:
+    """Verify updated exclusions block unrated aliases/media models while keeping active previews."""
+    for blocked in (
+        "models/gemini-flash-latest",
+        "models/gemini-3.1-flash-lite-preview",
+        "models/gemini-4-argon",
+        "models/genie-4",
+        "models/gemini-decision-1",
+    ):
+        assert (
+            is_eligible_registry_model({"name": blocked, "supported_actions": ["generateContent"]})
+            is False
+        )
+
+    for allowed in (
+        "models/gemini-3-flash-preview",
+        "models/gemini-3.1-pro-preview",
+        "models/gemini-3.1-flash-lite",
+        "models/gemini-4-carbon",
+        "models/gemini-4-neon",
+    ):
+        assert (
+            is_eligible_registry_model({"name": allowed, "supported_actions": ["generateContent"]})
+            is True
+        )
+
+    raw_dec7 = """
+    Gemini 4 Neon Text-out models 0 / 1K 0 / 2M 0 / Unlimited 
+    Gemini 4 Argon Text-out models 0 / 1K 0 / 2M 0 / Unlimited 
+    Gemini Omni 1.2 Flash Multi-modal generative models 0 / 8 0 / Unlimited 0 / 40 
+    Gemini Nano Banana 2.1 Multi-modal generative models 0 / 100 0 / 200K 0 / 1K 
+    Gemini Robotics ER 2 Preview Other models 0 / 1K 0 / 2M 0 / 86.4K 
+    Gemini Embedding 1 Other models 0 / 3K 0 / 1M 0 / Unlimited 
+    Gemma 4 31B Other models 0 / 30 0 / 16K 0 / 14.4K 
+    """
+    records = extract_rate_limit_records(raw_dec7)
+    assert set(records.keys()) == {"Gemini 4 Neon", "Gemma 4 31B"}
+
+
+def test_known_model_metadata_does_not_reintroduce_deprecated_models() -> None:
+    """Deprecated 2.0/argon entries must not be injected back into gemini_models.json."""
+    from dev.rate_limit_parser import KNOWN_MODEL_METADATA
+
+    assert "models/gemini-2.0-flash" not in KNOWN_MODEL_METADATA
+    assert "models/gemini-2.0-flash-lite" not in KNOWN_MODEL_METADATA
+    assert "models/gemini-4-argon" not in KNOWN_MODEL_METADATA
