@@ -29,12 +29,6 @@
     "TPM": "4M",
     "RPD": "150K"
   },
-  "Gemini 4 Argon": {
-    "Category": "Text-out models",
-    "RPM": "1K",
-    "TPM": "2M",
-    "RPD": "Unlimited"
-  },
   "Gemini 4 Carbon": {
     "Category": "Text-out models",
     "RPM": "1K",
@@ -46,12 +40,6 @@
     "RPM": "1K",
     "TPM": "2M",
     "RPD": "Unlimited"
-  },
-  "Gemini Robotics ER 2 Preview": {
-    "Category": "Other models",
-    "RPM": "1K",
-    "TPM": "2M",
-    "RPD": "86.4K"
   },
   "Gemini 3 Flash": {
     "Category": "Text-out models",
@@ -89,41 +77,11 @@
     "TPM": "2M",
     "RPD": "250"
   },
-  "Gemini Embedding 1": {
-    "Category": "Other models",
-    "RPM": "3K",
-    "TPM": "1M",
-    "RPD": "Unlimited"
-  },
-  "Gemini Embedding 2": {
-    "Category": "Other models",
-    "RPM": "3K",
-    "TPM": "1M",
-    "RPD": "Unlimited"
-  },
   "Gemini 2.5 Flash": {
     "Category": "Text-out models",
     "RPM": "1K",
     "TPM": "1M",
     "RPD": "10K"
-  },
-  "Gemini Omni 1.2 Flash": {
-    "Category": "Multi-modal generative models",
-    "RPM": "8",
-    "TPM": "Unlimited",
-    "RPD": "40"
-  },
-  "Gemini Omni 1.1 Flash": {
-    "Category": "Multi-modal generative models",
-    "RPM": "4",
-    "TPM": "Unlimited",
-    "RPD": "20"
-  },
-  "Gemini Nano Banana 2.1": {
-    "Category": "Multi-modal generative models",
-    "RPM": "100",
-    "TPM": "200K",
-    "RPD": "1K"
   },
   "Gemma 4 26B": {
     "Category": "Other models",

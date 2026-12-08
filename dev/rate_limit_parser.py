@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import importlib
 import json
 import logging
 import os
@@ -48,55 +49,11 @@ MODEL_MAPPING = {
     "gemini 2.0 flash": "models/gemini-2.0-flash",
     "gemini 2 flash lite": "models/gemini-2.0-flash-lite",
     "gemini 2.0 flash lite": "models/gemini-2.0-flash-lite",
-    "gemini 4 argon": "models/gemini-4-argon",
     "gemma 4 31b": "models/gemma-4-31b-it",
     "gemma 4 26b": "models/gemma-4-26b-a4b-it",
 }
 
-KNOWN_MODEL_METADATA: dict[str, dict[str, Any]] = {
-    "models/gemini-2.0-flash": {
-        "version": "001",
-        "display_name": "Gemini 2.0 Flash",
-        "description": "Gemini 2.0 Flash offering high performance and speed with 4M TPM paid limit.",
-        "input_token_limit": 1048576,
-        "output_token_limit": 8192,
-        "supported_actions": [
-            "generateContent",
-            "countTokens",
-            "createCachedContent",
-            "batchGenerateContent",
-        ],
-        "accessible_tiers": ["paid"],
-    },
-    "models/gemini-2.0-flash-lite": {
-        "version": "001",
-        "display_name": "Gemini 2.0 Flash-Lite",
-        "description": "Gemini 2.0 Flash-Lite optimized for cost efficiency and low latency with 4M TPM paid limit.",
-        "input_token_limit": 1048576,
-        "output_token_limit": 8192,
-        "supported_actions": [
-            "generateContent",
-            "countTokens",
-            "createCachedContent",
-            "batchGenerateContent",
-        ],
-        "accessible_tiers": ["paid"],
-    },
-    "models/gemini-4-argon": {
-        "version": "001",
-        "display_name": "Gemini 4 Argon",
-        "description": "Advanced reasoning model with 2M TPM limit.",
-        "input_token_limit": 1048576,
-        "output_token_limit": 65536,
-        "supported_actions": [
-            "generateContent",
-            "countTokens",
-            "createCachedContent",
-            "batchGenerateContent",
-        ],
-        "accessible_tiers": ["paid"],
-    },
-}
+KNOWN_MODEL_METADATA: dict[str, dict[str, Any]] = {}
 
 
 def parse_pdf_text(pdf_path: Path) -> str:
@@ -215,12 +172,49 @@ def extract_tier_entry(entry_data: dict[str, Any] | None) -> dict[str, float | i
     }
 
 
+def _resolve_exclusion_keywords() -> list[str]:
+    """Load active exclusion keywords from dev.model_sync with a safe fallback."""
+    for mod_name in ("dev.model_sync", "model_sync"):
+        try:
+            mod = importlib.import_module(mod_name)
+            return list(mod._get_exclusion_keywords())
+        except ImportError:
+            continue
+    return [
+        "image",
+        "imagen",
+        "lyria",
+        "veo",
+        "live",
+        "computer",
+        "robot",
+        "tts",
+        "tools",
+        "embedding",
+        "audio",
+        "transcribe",
+        "speech",
+        "music",
+        "antigravity",
+        "deep-research",
+        "banana",
+        "omni",
+        "nano",
+        "genie",
+        "decision",
+        "latest",
+        "gemini-3.1-flash-lite-preview",
+        "argon",
+    ]
+
+
 def extract_rate_limit_records(full_text: str) -> dict[str, dict[str, str]]:
     """Parse raw text into structured rate limit dictionaries by model display name."""
     pattern = re.compile(
         r"(?:Spend\s+)?(Gemini[\w\.\s\-]+?|Gemma[\w\.\s\-]+?)\s+(Text-out models|Other models|Multi-modal generative models)\s+[\d\.\,KMB]+\s*/\s*([\d\.\,KMB]+|Unlimited|-)\s+[\d\.\,KMB]+\s*/\s*([\d\.\,KMB]+|Unlimited|-)\s+[\d\.\,KMB]+\s*/\s*([\d\.\,KMB]+|Unlimited|-)",
         re.IGNORECASE,
     )
+    excluded_keywords = _resolve_exclusion_keywords()
     records: dict[str, dict[str, str]] = {}
     for match in pattern.finditer(full_text):
         raw_name, category, rpm_lim, tpm_lim, rpd_lim = match.groups()
@@ -228,6 +222,9 @@ def extract_rate_limit_records(full_text: str) -> dict[str, dict[str, str]]:
             r"^(?:spend\s+|changelog[^\w\s]*\s*|\n)+", "", raw_name.strip(), flags=re.IGNORECASE
         ).strip()
         if category == "Multi-modal generative models" and "TTS" in name_clean:
+            continue
+        name_lower = name_clean.lower()
+        if any(kw in name_lower for kw in excluded_keywords):
             continue
         records[name_clean] = {
             "Category": category,
