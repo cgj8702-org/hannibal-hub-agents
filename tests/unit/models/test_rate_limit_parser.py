@@ -382,3 +382,220 @@ def test_known_model_metadata_does_not_reintroduce_deprecated_models() -> None:
     assert "models/gemini-2.0-flash" not in KNOWN_MODEL_METADATA
     assert "models/gemini-2.0-flash-lite" not in KNOWN_MODEL_METADATA
     assert "models/gemini-4-argon" not in KNOWN_MODEL_METADATA
+
+
+def test_parse_service_usage_quotas_extracts_free_and_paid_tpm() -> None:
+    """Parser must extract Free RPM/TPM/RPD and Paid TPM while ignoring sub-dimensions."""
+    from dev import rate_limit_parser as rlp
+
+    metrics = [
+        {
+            "metric": rlp.FREE_REQUESTS_METRIC,
+            "consumerQuotaLimits": [
+                {
+                    "unit": "1/min/{project}/{model}",
+                    "quotaBuckets": [
+                        {"dimensions": {"model": "gemini-3.5-flash"}, "effectiveLimit": "5"},
+                        {"dimensions": {"model": "gemini-4-neon"}},
+                        {
+                            "dimensions": {"model": "gemini-3.5-flash", "region": "us-central1"},
+                            "effectiveLimit": "99",
+                        },
+                        {"dimensions": {"model": "gemma-4-31b"}, "effectiveLimit": "30"},
+                    ],
+                },
+                {
+                    "unit": "1/d/{project}/{model}",
+                    "quotaBuckets": [
+                        {"dimensions": {"model": "gemini-3.5-flash"}, "effectiveLimit": "20"},
+                        {"dimensions": {"model": "gemini-4-neon"}},
+                        {"dimensions": {"model": "gemma-4-31b"}, "effectiveLimit": "-1"},
+                    ],
+                },
+            ],
+        },
+        {
+            "metric": rlp.FREE_TOKENS_METRIC,
+            "consumerQuotaLimits": [
+                {
+                    "unit": "1/min/{project}/{model}",
+                    "quotaBuckets": [
+                        {"dimensions": {"model": "gemini-3.5-flash"}, "effectiveLimit": "250000"},
+                        {"dimensions": {"model": "gemma-4-31b"}, "effectiveLimit": "16000"},
+                    ],
+                }
+            ],
+        },
+        {
+            "metric": rlp.PAID_TOKENS_METRIC,
+            "consumerQuotaLimits": [
+                {
+                    "unit": "1/min/{project}/{model}",
+                    "quotaBuckets": [
+                        {"dimensions": {"model": "gemini-3.5-flash"}, "effectiveLimit": "2000000"},
+                        {"dimensions": {"model": "gemini-4-neon"}, "effectiveLimit": "2000000"},
+                        {"dimensions": {"model": "gemma-4-31b"}, "effectiveLimit": "16000"},
+                    ],
+                }
+            ],
+        },
+    ]
+
+    parsed = rlp.parse_service_usage_quotas(metrics)
+    assert parsed["gemini-3.5-flash"] == {
+        "free": {"rpm": 5, "tpm": 250_000, "rpd": 20.0},
+        "paid_tpm": 2_000_000,
+    }
+    assert parsed["gemini-4-neon"] == {
+        "free": {"rpm": 0, "tpm": 0, "rpd": 0.0},
+        "paid_tpm": 2_000_000,
+    }
+    assert parsed["gemma-4-31b"] == {
+        "free": {"rpm": 30, "tpm": 16_000, "rpd": 1_000_000.0},
+        "paid_tpm": 16_000,
+    }
+
+
+def test_apply_service_usage_quotas_merges_and_preserves_paid_pdf_limits() -> None:
+    """Service Usage sync must update free + paid.tpm while preserving PDF paid rpm/rpd."""
+    from dev import rate_limit_parser as rlp
+
+    registry = {
+        "models": [
+            {
+                "name": "models/gemini-3.5-flash",
+                "accessible_tiers": ["free", "paid"],
+                "rate_limits": {
+                    "free": {"rpm": 2, "tpm": 100_000, "rpd": 10.0},
+                    "paid": {"rpm": 1000, "tpm": 1_000_000, "rpd": 10_000.0},
+                },
+            },
+            {
+                "name": "models/gemini-3-flash-preview",
+                "accessible_tiers": ["free", "paid"],
+                "rate_limits": {},
+            },
+            {
+                "name": "models/gemini-4-neon",
+                "accessible_tiers": ["free", "paid"],
+                "rate_limits": {},
+            },
+            {
+                "name": "models/gemma-4-31b-it",
+                "accessible_tiers": ["free", "paid"],
+                "rate_limits": {},
+            },
+        ]
+    }
+    quotas = {
+        "gemini-3.5-flash": {
+            "free": {"rpm": 5, "tpm": 250_000, "rpd": 20.0},
+            "paid_tpm": 2_000_000,
+        },
+        "gemini-3-flash": {
+            "free": {"rpm": 5, "tpm": 250_000, "rpd": 20.0},
+            "paid_tpm": 2_000_000,
+        },
+        "gemini-4-neon": {
+            "free": {"rpm": 0, "tpm": 0, "rpd": 0.0},
+            "paid_tpm": 2_000_000,
+        },
+        "gemma-4-31b": {
+            "free": {"rpm": 30, "tpm": 16_000, "rpd": 14_400.0},
+            "paid_tpm": 16_000,
+        },
+    }
+
+    updated, changed = rlp.apply_service_usage_quotas(registry, quotas)
+    assert changed is True
+    by_name = {m["name"]: m for m in updated["models"]}
+
+    assert by_name["models/gemini-3.5-flash"]["rate_limits"] == {
+        "free": {"rpm": 5, "tpm": 250_000, "rpd": 20.0},
+        "paid": {"rpm": 1000, "tpm": 2_000_000, "rpd": 10_000.0},
+    }
+    assert by_name["models/gemini-3-flash-preview"]["rate_limits"] == {
+        "free": {"rpm": 5, "tpm": 250_000, "rpd": 20.0},
+        "paid": {"tpm": 2_000_000},
+    }
+    assert by_name["models/gemini-4-neon"]["accessible_tiers"] == ["paid"]
+    assert by_name["models/gemini-4-neon"]["rate_limits"]["paid"] == {"tpm": 2_000_000}
+    assert by_name["models/gemma-4-31b-it"]["rate_limits"]["paid"] == {"tpm": 16_000}
+
+    _, changed_again = rlp.apply_service_usage_quotas(updated, quotas)
+    assert changed_again is False
+
+
+def test_sync_service_usage_quotas_writes_src_and_mirror_and_handles_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """sync_service_usage_quotas degrades cleanly without ADC, syncs mirror, and fails on errors."""
+    from dev import rate_limit_parser as rlp
+
+    src_reg = tmp_path / "src" / "webhook_agent" / "assets" / "registries" / "gemini_models.json"
+    mirror_reg = tmp_path / "assets" / "registries" / "gemini_models.json"
+    src_reg.parent.mkdir(parents=True)
+    mirror_reg.parent.mkdir(parents=True)
+
+    initial_raw = json.dumps(
+        {
+            "models": [
+                {
+                    "name": "models/gemini-4-neon",
+                    "accessible_tiers": ["free", "paid"],
+                    "rate_limits": {},
+                }
+            ]
+        },
+        indent=2,
+    )
+    src_reg.write_text(initial_raw, encoding="utf-8")
+    mirror_reg.write_text(initial_raw, encoding="utf-8")
+
+    monkeypatch.setattr(rlp, "fetch_service_usage_quotas", lambda project_id=None: None)
+    assert rlp.sync_service_usage_quotas(root_dir=tmp_path) is True
+
+    sample_quotas = {
+        "gemini-4-neon": {
+            "free": {"rpm": 0, "tpm": 0, "rpd": 0.0},
+            "paid_tpm": 2_000_000,
+        }
+    }
+    monkeypatch.setattr(rlp, "fetch_service_usage_quotas", lambda project_id=None: sample_quotas)
+    assert rlp.sync_service_usage_quotas(root_dir=tmp_path) is True
+    assert src_reg.read_text(encoding="utf-8") == mirror_reg.read_text(encoding="utf-8")
+    saved = json.loads(src_reg.read_text(encoding="utf-8"))
+    assert saved["models"][0]["rate_limits"]["paid"] == {"tpm": 2_000_000}
+
+    def _boom(project_id: str | None = None) -> dict[str, Any]:
+        raise RuntimeError("http 403")
+
+    monkeypatch.setattr(rlp, "fetch_service_usage_quotas", _boom)
+    assert rlp.sync_service_usage_quotas(root_dir=tmp_path) is False
+
+
+def test_should_include_tier_and_pipeline_failure_propagation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Partial paid TPM keeps paid accessible while Service Usage or parser errors fail pipeline."""
+    from dev import rate_limit_parser as rlp
+
+    assert model_sync._should_include_tier("paid", {"paid": {"tpm": 2_000_000}}) is True
+    assert (
+        model_sync._should_include_tier("free", {"free": {"rpm": 0, "tpm": 0, "rpd": 0.0}}) is False
+    )
+
+    async def _ok() -> bool:
+        return True
+
+    monkeypatch.setattr(model_sync, "fetch_model_registry", _ok)
+    monkeypatch.setattr(rlp, "main", lambda _args: None)
+    monkeypatch.setattr(rlp, "sync_service_usage_quotas", lambda: False)
+    assert asyncio.run(model_sync.run_pipeline()) is False
+
+    def _boom(_args: list[str]) -> None:
+        raise RuntimeError("corrupt pdf")
+
+    monkeypatch.setattr(rlp, "main", _boom)
+    assert asyncio.run(model_sync.run_pipeline()) is False

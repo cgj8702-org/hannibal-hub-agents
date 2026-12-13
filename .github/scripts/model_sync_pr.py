@@ -17,7 +17,8 @@ import re
 import subprocess
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -54,6 +55,7 @@ class RegistryDiff:
     removed: tuple[ModelChange, ...]
     updated: tuple[ModelChange, ...]
     missing_rate_limits: tuple[ModelChange, ...]
+    partial_paid_limits: tuple[ModelChange, ...] = ()
 
     @property
     def has_changes(self) -> bool:
@@ -246,11 +248,26 @@ def summarize_registry_diff(
         if not after_map[name].get("rate_limits")
     ]
 
+    partial_paid_limits = []
+    for name in sorted(after_map):
+        entry = after_map[name]
+        tiers = entry.get("accessible_tiers") or []
+        rl = entry.get("rate_limits") or {}
+        paid_rl = rl.get("paid") if isinstance(rl, dict) else None
+        if (
+            "paid" in tiers
+            and rl
+            and isinstance(paid_rl, dict)
+            and (paid_rl.get("rpm") is None or paid_rl.get("rpd") is None)
+        ):
+            partial_paid_limits.append(_to_model_change(entry))
+
     return RegistryDiff(
         added=tuple(added),
         removed=tuple(removed),
         updated=tuple(updated),
         missing_rate_limits=tuple(missing_rate_limits),
+        partial_paid_limits=tuple(partial_paid_limits),
     )
 
 
@@ -334,6 +351,18 @@ def build_pr_body(
         for m in diff.missing_rate_limits:
             lines.append(f"> - `{m.name}` ({m.display_name})")
 
+    if diff.partial_paid_limits:
+        lines.extend(
+            [
+                "",
+                "> [!NOTE]",
+                "> The following paid-tier models have Free limits and Paid TPM synced from GCP Service Usage, "
+                "but are still missing Paid `rpm`/`rpd` (export updated Google AI Studio Paid Tier PDF into `data/` when available):",
+            ]
+        )
+        for m in diff.partial_paid_limits:
+            lines.append(f"> - `{m.name}` ({m.display_name})")
+
     lines.extend(["", "### Changed Files"])
     for path in changed_files:
         lines.append(f"- `{path}`")
@@ -381,6 +410,35 @@ def build_pr_body(
     return "\n".join(lines) + "\n"
 
 
+def _build_step_summary_report(
+    *,
+    outcome: str,
+    changed_files: Sequence[str] = (),
+    diff: RegistryDiff | None = None,
+) -> str:
+    """Render a detailed GitHub Actions workflow summary for Model Sync runs."""
+    lines = ["### Model Sync", "", f"**Outcome:** {outcome}"]
+    if changed_files:
+        lines.extend(["", "| Artifact | Status |", "| :--- | :--- |"])
+        for path in changed_files:
+            lines.append(f"| `{path}` | Updated vs `main` |")
+    if diff is not None:
+        if diff.has_changes:
+            lines.append(
+                f"\n**Registry Delta:** `+{len(diff.added)}` added, "
+                f"`-{len(diff.removed)}` removed, `~{len(diff.updated)}` updated"
+            )
+        else:
+            lines.append("\n**Registry Delta:** No model additions, removals, or spec changes.")
+        if diff.missing_rate_limits:
+            unrated = ", ".join(f"`{m.name}`" for m in diff.missing_rate_limits)
+            lines.append(f"**Missing Rate Limits:** {unrated}")
+        if diff.partial_paid_limits:
+            partial = ", ".join(f"`{m.name}`" for m in diff.partial_paid_limits)
+            lines.append(f"**Partial Paid Limits (Missing RPM/RPD):** {partial}")
+    return "\n".join(lines) + "\n"
+
+
 def _remote_branch_exists(repo_root: Path, branch: str) -> bool:
     proc = _run(["git", "ls-remote", "--heads", "origin", branch], cwd=repo_root)
     return bool(proc.stdout.strip())
@@ -421,118 +479,218 @@ def _fetch_branch(repo_root: Path, branch: str) -> None:
     )
 
 
-def run_preflight(repo_root: Path) -> int:
-    """Check whether chore/model-sync has manual commits that must not be overwritten."""
-    _fetch_branch(repo_root, BASE_BRANCH)
-    if not _remote_branch_exists(repo_root, BRANCH_NAME):
-        _set_github_output("should_run", "true")
-        return 0
+def _is_ancestor(repo_root: Path, ancestor_ref: str, descendant_ref: str) -> bool:
+    proc = _run(
+        ["git", "merge-base", "--is-ancestor", ancestor_ref, descendant_ref],
+        cwd=repo_root,
+        check=False,
+    )
+    return proc.returncode == 0
 
-    _fetch_branch(repo_root, BRANCH_NAME)
+
+def _resolve_repo_slug(repo_root: Path) -> str:
+    repo_slug = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if repo_slug:
+        return repo_slug
+    remote_url = _run(["git", "remote", "get-url", "origin"], cwd=repo_root).stdout.strip()
+    match = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$", remote_url)
+    if not match:
+        raise RuntimeError(f"Could not determine GitHub repository slug from {remote_url}")
+    return match.group(1)
+
+
+@contextmanager
+def _authenticated_origin(repo_root: Path, gh_token: str | None) -> Iterator[None]:
+    """Temporarily point origin at an x-access-token URL for authenticated git operations."""
+    token = (gh_token or "").strip()
+    if not token:
+        yield
+        return
+
+    original_remote = _run(["git", "remote", "get-url", "origin"], cwd=repo_root).stdout.strip()
+    repo_slug = _resolve_repo_slug(repo_root)
+    auth_remote = f"https://x-access-token:{token}@github.com/{repo_slug}.git"
+    try:
+        _run(["git", "remote", "set-url", "origin", auth_remote], cwd=repo_root)
+        yield
+    finally:
+        _run(["git", "remote", "set-url", "origin", original_remote], cwd=repo_root, check=False)
+
+
+def run_preflight(repo_root: Path) -> int:
+    """Check whether an active chore/model-sync PR carries manual commits."""
+    gh_token = (os.environ.get("GH_TOKEN") or "").strip()
+    with _authenticated_origin(repo_root, gh_token):
+        _fetch_branch(repo_root, BASE_BRANCH)
+        if not _remote_branch_exists(repo_root, BRANCH_NAME):
+            msg = f"No existing `origin/{BRANCH_NAME}` branch; proceeding with scheduled sync."
+            print(msg)
+            _append_step_summary(f"### Model Sync Preflight\n\n- {msg}\n")
+            _set_github_output("should_run", "true")
+            return 0
+
+        _fetch_branch(repo_root, BRANCH_NAME)
+
     messages = _branch_commit_messages(repo_root, f"origin/{BASE_BRANCH}", f"origin/{BRANCH_NAME}")
     if has_manual_commits(messages):
+        if gh_token:
+            open_pr = _get_open_pr(repo_root, BRANCH_NAME, {"GH_TOKEN": gh_token})
+            if open_pr is None:
+                msg = (
+                    f"Orphaned `origin/{BRANCH_NAME}` has manual commit(s) but no open PR; "
+                    "superseding closed branch cleanly."
+                )
+                print(msg)
+                _append_step_summary(f"### Model Sync Preflight\n\n- {msg}\n")
+                _set_github_output("should_run", "true")
+                return 0
+
         msg = (
             f"Manual commit(s) detected on `origin/{BRANCH_NAME}` without `{SYNC_TRAILER}`. "
-            "Pausing automated model sync until that branch/PR is merged or closed."
+            "Pausing automated model sync until that open PR is merged or closed."
         )
         print(msg)
         _append_step_summary(f"### Model Sync Paused\n\n{msg}\n")
         _set_github_output("should_run", "false")
         return 0
 
+    msg = f"Rolling branch `origin/{BRANCH_NAME}` contains automated sync commits only; proceeding."
+    print(msg)
+    _append_step_summary(f"### Model Sync Preflight\n\n- {msg}\n")
     _set_github_output("should_run", "true")
     return 0
 
 
+def _restore_artifact_snapshots(repo_root: Path, snapshots: dict[str, str | None]) -> list[str]:
+    """Write or delete artifact files on the checked-out branch and return touched paths."""
+    touched: list[str] = []
+    for rel_path, content in snapshots.items():
+        target = repo_root / rel_path
+        if content is None:
+            if target.exists():
+                target.unlink()
+                touched.append(rel_path)
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        touched.append(rel_path)
+    return touched
+
+
 def run_publish(repo_root: Path, *, dry_run: bool = False) -> int:
     """Compare synced artifacts against main and open/update chore/model-sync PR."""
-    _fetch_branch(repo_root, BASE_BRANCH)
-    base_ref = f"origin/{BASE_BRANCH}"
-
-    changed_files = _changed_artifact_paths(repo_root, base_ref)
-    if not changed_files:
-        msg = "No semantic model registry or rate-limit changes detected vs main."
-        print(msg)
-        _append_step_summary(f"### Model Sync\n\n{msg}\n")
-        return 0
-
-    remote_exists = _remote_branch_exists(repo_root, BRANCH_NAME)
-    if remote_exists:
-        _fetch_branch(repo_root, BRANCH_NAME)
-        remote_ref = f"origin/{BRANCH_NAME}"
-        messages = _branch_commit_messages(repo_root, base_ref, remote_ref)
-        if has_manual_commits(messages):
-            msg = (
-                f"Manual commit(s) detected on `{remote_ref}` without `{SYNC_TRAILER}`. "
-                "Skipping push to protect manual changes."
-            )
-            print(msg)
-            _append_step_summary(f"### Model Sync Paused\n\n{msg}\n")
-            return 0
-
-    before_models = _parse_models(_read_git_file(repo_root, base_ref, PRIMARY_REGISTRY))
-    after_models = _parse_models(_read_worktree_file(repo_root, PRIMARY_REGISTRY))
-    diff = summarize_registry_diff(before_models, after_models)
-
-    pr_title = build_pr_title(diff)
-    pr_body = build_pr_body(diff, changed_files=changed_files)
-
-    if dry_run:
-        print(f"[DRY RUN] Title: {pr_title}")
-        print(f"[DRY RUN] Changed files: {changed_files}")
-        print(pr_body)
-        return 0
-
     gh_token = (os.environ.get("GH_TOKEN") or "").strip()
-    if not gh_token:
+    if not dry_run and not gh_token:
         raise RuntimeError(
             "GH_TOKEN environment variable is required to push chore/model-sync and manage PRs."
         )
+
+    base_ref = f"origin/{BASE_BRANCH}"
     gh_env = {"GH_TOKEN": gh_token}
+    with _authenticated_origin(repo_root, None if dry_run else gh_token):
+        _fetch_branch(repo_root, BASE_BRANCH)
 
-    open_pr = _get_open_pr(repo_root, BRANCH_NAME, gh_env) if remote_exists else None
-    if open_pr and working_tree_matches_ref(repo_root, f"origin/{BRANCH_NAME}"):
-        msg = (
-            f"Open PR #{open_pr['number']} ({open_pr['url']}) on `{BRANCH_NAME}` is already "
-            "semantically up to date. Skipping push to preserve existing CI and Auditor review."
-        )
-        print(msg)
-        _append_step_summary(f"### Model Sync\n\n{msg}\n")
-        return 0
+        changed_files = _changed_artifact_paths(repo_root, base_ref)
+        if not changed_files:
+            msg = "No semantic model registry or rate-limit changes detected vs main."
+            if not dry_run and _remote_branch_exists(repo_root, BRANCH_NAME):
+                _fetch_branch(repo_root, BRANCH_NAME)
+                remote_ref = f"origin/{BRANCH_NAME}"
+                messages = _branch_commit_messages(repo_root, base_ref, remote_ref)
+                open_pr = _get_open_pr(repo_root, BRANCH_NAME, gh_env)
+                if open_pr and not has_manual_commits(messages):
+                    _run(
+                        [
+                            "gh",
+                            "pr",
+                            "close",
+                            str(open_pr["number"]),
+                            "--delete-branch",
+                            "--comment",
+                            "Closing stale rolling sync PR: `main` already contains all synced changes.",
+                        ],
+                        cwd=repo_root,
+                        env=gh_env,
+                    )
+                    msg = f"Closed stale rolling sync PR #{open_pr['number']} ({open_pr['url']}): `main` is already up to date."
+            print(msg)
+            _append_step_summary(_build_step_summary_report(outcome=msg))
+            return 0
 
-    _run(["git", "checkout", "-B", BRANCH_NAME], cwd=repo_root)
-    existing_to_stage = [p for p in changed_files if (repo_root / p).exists()]
-    if existing_to_stage:
-        _run(["git", "add", "--", *existing_to_stage], cwd=repo_root)
-
-    commit_env = {
-        "GIT_AUTHOR_NAME": AUTHOR_NAME,
-        "GIT_AUTHOR_EMAIL": AUTHOR_EMAIL,
-        "GIT_COMMITTER_NAME": AUTHOR_NAME,
-        "GIT_COMMITTER_EMAIL": AUTHOR_EMAIL,
-    }
-    commit_msg = f"{pr_title}\n\n{SYNC_TRAILER}\n"
-    _run(["git", "commit", "-m", commit_msg], cwd=repo_root, env=commit_env)
-
-    original_remote = _run(["git", "remote", "get-url", "origin"], cwd=repo_root).stdout.strip()
-    repo_slug = os.environ.get("GITHUB_REPOSITORY", "").strip()
-    if not repo_slug:
-        match = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$", original_remote)
-        if not match:
-            raise RuntimeError(f"Could not determine GitHub repository slug from {original_remote}")
-        repo_slug = match.group(1)
-
-    auth_remote = f"https://x-access-token:{gh_token}@github.com/{repo_slug}.git"
-
-    try:
-        _run(["git", "remote", "set-url", "origin", auth_remote], cwd=repo_root)
-        push_cmd = ["git", "push"]
+        remote_exists = _remote_branch_exists(repo_root, BRANCH_NAME)
         if remote_exists:
+            _fetch_branch(repo_root, BRANCH_NAME)
+            remote_ref = f"origin/{BRANCH_NAME}"
+            messages = _branch_commit_messages(repo_root, base_ref, remote_ref)
+            open_pr_for_guard = None if dry_run else _get_open_pr(repo_root, BRANCH_NAME, gh_env)
+            if has_manual_commits(messages) and (dry_run or open_pr_for_guard is not None):
+                msg = (
+                    f"Manual commit(s) detected on `{remote_ref}` without `{SYNC_TRAILER}`. "
+                    "Skipping push to protect manual changes."
+                )
+                print(msg)
+                _append_step_summary(f"### Model Sync Paused\n\n{msg}\n")
+                return 0
+
+        before_models = _parse_models(_read_git_file(repo_root, base_ref, PRIMARY_REGISTRY))
+        after_models = _parse_models(_read_worktree_file(repo_root, PRIMARY_REGISTRY))
+        diff = summarize_registry_diff(before_models, after_models)
+
+        pr_title = build_pr_title(diff)
+        pr_body = build_pr_body(diff, changed_files=changed_files)
+
+        if dry_run:
+            print(f"[DRY RUN] Title: {pr_title}")
+            print(f"[DRY RUN] Changed files: {changed_files}")
+            print(pr_body)
+            return 0
+
+        open_pr = _get_open_pr(repo_root, BRANCH_NAME, gh_env) if remote_exists else None
+        if open_pr and working_tree_matches_ref(repo_root, f"origin/{BRANCH_NAME}"):
+            msg = (
+                f"Open PR #{open_pr['number']} ({open_pr['url']}) on `{BRANCH_NAME}` is already "
+                "semantically up to date. Skipping push to preserve existing CI and Auditor review."
+            )
+            print(msg)
+            _append_step_summary(
+                _build_step_summary_report(outcome=msg, changed_files=changed_files, diff=diff)
+            )
+            return 0
+
+        snapshots = {rel: _read_worktree_file(repo_root, rel) for rel in ARTIFACT_PATHS}
+        append_to_open_pr = bool(
+            open_pr and remote_exists and _is_ancestor(repo_root, base_ref, f"origin/{BRANCH_NAME}")
+        )
+        if append_to_open_pr:
+            _run(
+                ["git", "checkout", "-f", "-B", BRANCH_NAME, f"origin/{BRANCH_NAME}"], cwd=repo_root
+            )
+            staged_candidates = _restore_artifact_snapshots(repo_root, snapshots)
+        else:
+            _run(["git", "checkout", "-B", BRANCH_NAME], cwd=repo_root)
+            staged_candidates = list(changed_files)
+
+        to_add = [p for p in staged_candidates if (repo_root / p).exists()]
+        to_rm = [p for p in staged_candidates if not (repo_root / p).exists()]
+        if to_add:
+            _run(["git", "add", "--", *to_add], cwd=repo_root)
+        if to_rm:
+            _run(["git", "rm", "--ignore-unmatch", "--", *to_rm], cwd=repo_root)
+
+        commit_env = {
+            "GIT_AUTHOR_NAME": AUTHOR_NAME,
+            "GIT_AUTHOR_EMAIL": AUTHOR_EMAIL,
+            "GIT_COMMITTER_NAME": AUTHOR_NAME,
+            "GIT_COMMITTER_EMAIL": AUTHOR_EMAIL,
+        }
+        commit_msg = f"{pr_title}\n\n{SYNC_TRAILER}\n"
+        _run(["git", "commit", "-m", commit_msg], cwd=repo_root, env=commit_env)
+
+        push_cmd = ["git", "push"]
+        if remote_exists and not append_to_open_pr:
             push_cmd.append("--force-with-lease")
         push_cmd.extend(["origin", BRANCH_NAME])
         _run(push_cmd, cwd=repo_root)
-    finally:
-        _run(["git", "remote", "set-url", "origin", original_remote], cwd=repo_root, check=False)
 
     with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8", suffix=".md") as tf:
         tf.write(pr_body)
@@ -575,7 +733,9 @@ def run_publish(repo_root: Path, *, dry_run: bool = False) -> int:
             )
             msg = f"Opened rolling sync PR: {proc.stdout.strip()}"
         print(msg)
-        _append_step_summary(f"### Model Sync\n\n{msg}\n")
+        _append_step_summary(
+            _build_step_summary_report(outcome=msg, changed_files=changed_files, diff=diff)
+        )
     finally:
         body_file.unlink(missing_ok=True)
 

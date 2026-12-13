@@ -253,3 +253,116 @@ def test_run_publish_opens_pr_and_skips_timestamp_only_updates(
     gh_calls.clear()
     assert m.run_publish(work) == 0
     assert any(call[:3] == ["gh", "pr", "edit"] for call in gh_calls)
+
+    # Incremental commit must preserve parent commit on chore/model-sync (2 commits ahead of main)
+    log_out = _git(work, "log", "origin/main..origin/chore/model-sync", "--oneline").splitlines()
+    assert len(log_out) == 2
+
+    # Simulate main catching up while PR #42 is still open -> closes stale PR
+    _git(work, "checkout", "main")
+    reg_path.write_text(
+        json.dumps(
+            {
+                "models": [{"name": "models/gemini-4-neon"}, {"name": "models/gemini-4-argon"}],
+                "updated_at": "2026-12-10",
+            }
+        ),
+        encoding="utf-8",
+    )
+    _git(work, "add", m.PRIMARY_REGISTRY)
+    _git(work, "commit", "-m", "chore: catch up main")
+    _git(work, "push", "origin", "main")
+    gh_calls.clear()
+    assert m.run_publish(work) == 0
+    assert any(call[:3] == ["gh", "pr", "close"] for call in gh_calls)
+
+
+def test_partial_paid_limits_surfaces_note_in_pr_body_and_summary() -> None:
+    """Paid models with paid.tpm synced from Service Usage but no rpm/rpd must trigger NOTE."""
+    before = [
+        {
+            "name": "models/gemini-4-test",
+            "display_name": "Gemini 4 Test",
+            "accessible_tiers": ["free", "paid"],
+            "rate_limits": {
+                "free": {"rpm": 5, "tpm": 250_000, "rpd": 20.0},
+                "paid": {"rpm": 1000, "tpm": 2_000_000, "rpd": 10_000.0},
+            },
+        }
+    ]
+    after = [
+        *before,
+        {
+            "name": "models/gemini-4-partial",
+            "display_name": "Gemini 4 Partial",
+            "accessible_tiers": ["free", "paid"],
+            "rate_limits": {
+                "free": {"rpm": 5, "tpm": 250_000, "rpd": 20.0},
+                "paid": {"tpm": 2_000_000},
+            },
+        },
+    ]
+
+    diff = m.summarize_registry_diff(before, after)
+    assert [x.name for x in diff.missing_rate_limits] == []
+    assert [x.name for x in diff.partial_paid_limits] == ["models/gemini-4-partial"]
+
+    body = m.build_pr_body(diff, changed_files=[m.PRIMARY_REGISTRY, m.MIRROR_REGISTRY])
+    assert "> [!NOTE]" in body
+    assert "still missing Paid `rpm`/`rpd`" in body
+    assert "`models/gemini-4-partial` (Gemini 4 Partial)" in body
+
+    summary = m._build_step_summary_report(
+        outcome="Updated",
+        changed_files=[m.PRIMARY_REGISTRY],
+        diff=diff,
+    )
+    assert "**Partial Paid Limits (Missing RPM/RPD):** `models/gemini-4-partial`" in summary
+
+
+def test_preflight_supersedes_orphaned_closed_manual_branch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Orphaned remote chore/model-sync with no open PR must not block scheduled sync."""
+    remote = tmp_path / "remote.git"
+    work = tmp_path / "work"
+    _git(tmp_path, "init", "--bare", str(remote))
+    _git(tmp_path, "clone", str(remote), str(work))
+    _git(work, "config", "user.name", "Test")
+    _git(work, "config", "user.email", "test@example.com")
+    _git(work, "checkout", "-b", "main")
+    (work / "README.md").write_text("hi\n", encoding="utf-8")
+    _git(work, "add", "README.md")
+    _git(work, "commit", "-m", "init")
+    _git(work, "push", "-u", "origin", "main")
+
+    _git(work, "checkout", "-b", m.BRANCH_NAME)
+    (work / "README.md").write_text("manual edit\n", encoding="utf-8")
+    _git(work, "add", "README.md")
+    _git(work, "commit", "-m", "chore: old manual branch")
+    _git(work, "push", "-u", "origin", m.BRANCH_NAME)
+    _git(work, "checkout", "main")
+
+    real_run = m._run
+
+    def _fake_run(
+        cmd: list[str],
+        *,
+        cwd: Path,
+        env: dict[str, str] | None = None,
+        check: bool = True,
+    ) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["git", "remote", "set-url"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return real_run(cmd, cwd=cwd, env=env, check=check)
+
+    gh_out = tmp_path / "gh_output.txt"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(gh_out))
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "cgj8702-org/hannibal-hub-agents")
+    monkeypatch.setattr(m, "_run", _fake_run)
+    monkeypatch.setattr(m, "_get_open_pr", lambda *_a, **_kw: None)
+
+    assert m.run_preflight(work) == 0
+    assert "should_run=true" in gh_out.read_text(encoding="utf-8")
