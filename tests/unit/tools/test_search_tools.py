@@ -285,3 +285,55 @@ def test_run_pytest_forces_free_tier_env_in_subprocess() -> None:
             assert "1 passed" in res
 
     asyncio.run(_run())
+
+
+def test_search_files_single_file_and_safety_guards() -> None:
+    """search_files must search single files cleanly while honoring dotfile/symlink rules."""
+
+    async def _run() -> None:
+        with tempfile.TemporaryDirectory() as parent_dir:
+            parent = Path(parent_dir)
+            outside = parent / "secret.txt"
+            outside.write_text("target_symbol = 'outside'\n", encoding="utf-8")
+
+            root = parent / "workspace"
+            (root / "src").mkdir(parents=True)
+            (root / "src" / "alpha.py").write_text("target_symbol = 1\n", encoding="utf-8")
+            (root / "src" / "beta.py").write_text("target_symbol = 2\n", encoding="utf-8")
+            (root / ".github" / "workflows").mkdir(parents=True)
+            (root / ".github" / "workflows" / "ci.yml").write_text(
+                "name: target_symbol\n", encoding="utf-8"
+            )
+            (root / ".hidden.py").write_text("target_symbol = 3\n", encoding="utf-8")
+            (root / "leaked_symlink.txt").symlink_to(outside)
+
+            env = LocalEnvironment(root)
+            with use_environment(env):
+                res_file = await search_files(pattern="target_symbol", path="src/alpha.py")
+                assert "error" not in res_file
+                assert res_file["total"] == 1
+                assert res_file["matches"][0]["path"] == "alpha.py"
+
+                res_workflow = await search_files(
+                    pattern="target_symbol",
+                    path=".github/workflows/ci.yml",
+                )
+                assert "error" not in res_workflow
+                assert res_workflow["total"] == 1
+
+                res_hidden_skip = await search_files(pattern="target_symbol", path=".hidden.py")
+                assert res_hidden_skip["total"] == 0
+
+                res_hidden_allow = await search_files(
+                    pattern="target_symbol", path=".hidden.py", no_ignore=True
+                )
+                assert res_hidden_allow["total"] == 1
+
+                res_missing = await search_files(pattern="target_symbol", path="src/missing.py")
+                assert "error" in res_missing
+
+                res_escape = await search_files(pattern="target_symbol", path="leaked_symlink.txt")
+                assert "error" in res_escape
+                assert "escapes environment boundary" in res_escape["error"]
+
+    asyncio.run(_run())

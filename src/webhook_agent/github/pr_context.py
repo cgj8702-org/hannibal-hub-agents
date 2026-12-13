@@ -5,8 +5,10 @@ Extracted from processor.py as part of Phase 3d modularization.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
+from collections.abc import Sequence
 from typing import Any
 
 from github import Github
@@ -395,11 +397,95 @@ def _prefetch_previous_bot_reviews(gh: Github, repo_name: str, payload: dict[str
         logger.debug("Could not pre-fetch previous bot reviews: %s", exc)
 
 
+def collect_sync_incremental_diff(
+    pr: Any,
+    *,
+    bot_reviews: Sequence[Any] | None = None,
+    base_diff: str = "",
+    base_paths: Sequence[str] | None = None,
+) -> tuple[str, list[str]]:
+    """Collect commit-range diffs from prior bot review commit(s) to current PR head.
+
+    When ``base_diff`` or ``base_paths`` are supplied, returns the deduplicated union
+    so resolution grounding checks both the net PR diff (``base..head``) and any
+    inter-commit revert/deletion since the prior bot review. Never raises.
+    """
+    merged_paths = list(dict.fromkeys(base_paths or ()))
+    raw_head_sha = getattr(getattr(pr, "head", None), "sha", None)
+    head_sha = raw_head_sha.strip() if isinstance(raw_head_sha, str) else ""
+    repo = (
+        getattr(getattr(pr, "head", None), "repo", None)
+        or getattr(getattr(pr, "base", None), "repo", None)
+        or getattr(pr, "repo", None)
+    )
+    if pr is None or not head_sha or repo is None or not hasattr(repo, "compare"):
+        return base_diff, merged_paths
+
+    reviews_to_scan: Sequence[Any]
+    if bot_reviews is None:
+        fetched: list[Any] = []
+        with contextlib.suppress(Exception):
+            for rev in pr.get_reviews():
+                user = getattr(rev, "user", None)
+                login = (getattr(user, "login", "") or "").lower() if user else ""
+                if is_hannibal_bot_login(login):
+                    fetched.append(rev)
+        reviews_to_scan = fetched
+    else:
+        reviews_to_scan = bot_reviews
+
+    latest_prior_sha = ""
+    earliest_blocker_sha = ""
+    for rev in reviews_to_scan:
+        raw_rev_sha = getattr(rev, "commit_id", None)
+        sha = raw_rev_sha.strip() if isinstance(raw_rev_sha, str) else ""
+        if not sha or sha == head_sha:
+            continue
+        latest_prior_sha = sha
+        state = str(getattr(rev, "state", "") or "").upper()
+        if state == "CHANGES_REQUESTED" and not earliest_blocker_sha:
+            earliest_blocker_sha = sha
+
+    prior_shas: list[str] = []
+    for sha in (latest_prior_sha, earliest_blocker_sha):
+        if sha and sha not in prior_shas:
+            prior_shas.append(sha)
+
+    if not prior_shas:
+        return base_diff, merged_paths
+
+    from webhook_agent.review.grounding import diff_text_from_patches
+
+    diff_chunks: list[str] = [base_diff] if base_diff else []
+    seen_files: set[str] = set(merged_paths)
+
+    for prior_sha in prior_shas:
+        with contextlib.suppress(Exception):
+            comparison = repo.compare(prior_sha, head_sha)
+            comp_files = getattr(comparison, "files", None) or []
+            patches: dict[str, str | None] = {}
+            for cf in comp_files:
+                fn = getattr(cf, "filename", None)
+                if not fn:
+                    continue
+                fn_str = str(fn)
+                if fn_str not in seen_files:
+                    seen_files.add(fn_str)
+                    merged_paths.append(fn_str)
+                patches[fn_str] = getattr(cf, "patch", None)
+            chunk = diff_text_from_patches(patches) if patches else ""
+            if chunk:
+                diff_chunks.append(chunk)
+
+    return "\n".join(diff_chunks).strip(), merged_paths
+
+
 __all__ = [
     "_prefetch_inline_comment_context",
     "_prefetch_linked_issue_spec",
     "_prefetch_pr_diff",
     "_prefetch_previous_bot_reviews",
     "_should_prefetch_diff",
+    "collect_sync_incremental_diff",
     "fetch_pr_raw_diff",
 ]

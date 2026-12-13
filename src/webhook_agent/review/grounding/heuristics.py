@@ -23,6 +23,28 @@ from webhook_agent.review.grounding.citations import (
 
 _TEST_CLAIM_RE = re.compile(r"(\d+)[^\d\n]{0,30}?tests?\b", re.I)
 _ADDED_TEST_RE = re.compile(r"^\+\s*(?:async )?def test_", re.M)
+_COMMON_PATH_ROOTS = frozenset(
+    {
+        "app",
+        "assets",
+        "bin",
+        "cmd",
+        "config",
+        "data",
+        "dev",
+        "doc",
+        "docs",
+        "internal",
+        "lib",
+        "packages",
+        "pkg",
+        "rag_service",
+        "scripts",
+        "src",
+        "test",
+        "tests",
+    }
+)
 
 
 def extract_identifiers(text: str) -> set[str]:
@@ -66,7 +88,19 @@ def extract_cited_paths(text: str) -> set[str]:
         if any(candidate.startswith(pfx) for pfx in _KNOWN_STDLIB_MODULE_PREFIXES):
             continue
         if "/" in candidate:
-            paths.add(candidate)
+            # Exclude English slash prose (e.g. "uninstalled/unregistered", "rpm/rpd",
+            # "read_file/search_files") while preserving dotfiles, extensioned files,
+            # standard repo root paths, and multi-directory paths.
+            head_seg, _, leaf_seg = candidate.partition("/")
+            leaf_tail = leaf_seg.rsplit("/", 1)[-1]
+            leaf_ext = leaf_tail.rsplit(".", 1)[-1] if "." in leaf_tail else ""
+            if (
+                candidate.startswith(".")
+                or leaf_ext in _KNOWN_EXTENSIONS
+                or head_seg in _COMMON_PATH_ROOTS
+                or candidate.count("/") >= 2
+            ):
+                paths.add(candidate)
             continue
         ext = (match.group(1) or "").lower()
         if ext in _KNOWN_EXTENSIONS:

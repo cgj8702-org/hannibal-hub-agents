@@ -1159,3 +1159,140 @@ def test_enforce_verdict_repairs_citations_before_grounding_telemetry(
     assert verdict == "APPROVE"
     assert "src/webhook_agent/models/model_chain.py:304" in rendered
     assert "soft:context_only_line" not in caplog.text
+
+
+def test_extract_cited_paths_ignores_prose_slash_pairs() -> None:
+    """Slash-separated prose words must not be mistaken for repository file paths."""
+    from webhook_agent.review.grounding import extract_cited_paths
+
+    assert (
+        extract_cited_paths(
+            "When pytest-asyncio is uninstalled/unregistered, rpm/rpd free/paid or read_file/search_files differ."
+        )
+        == set()
+    )
+    assert extract_cited_paths(
+        "Uninstalled/unregistered error in tests/unit/tools/test_search_tools.py and .github/policy.yml"
+    ) == {"tests/unit/tools/test_search_tools.py", ".github/policy.yml"}
+
+
+def test_verify_resolutions_accepts_test_removal_and_incremental_revert(tmp_path: Path) -> None:
+    """Reverting code/tests added earlier in the same PR must resolve cleanly via incremental diff."""
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from webhook_agent.environment import LocalEnvironment, use_environment
+    from webhook_agent.review.grounding import verify_resolutions
+    from webhook_agent.review.metadata import serialize_review_metadata
+    from webhook_agent.review.review_enforcer import _enforce_verdict
+
+    removal_only_diff = (
+        "--- a/tests/unit/test_sample.py\n"
+        "+++ b/tests/unit/test_sample.py\n"
+        "@@ -40,4 +40,0 @@\n"
+        "-def test_removed_case():\n"
+        "-    assert True\n"
+    )
+    res_test_removed = [
+        {
+            "category": "CRITICAL",
+            "item_description": "Missing test coverage case failing in runner",
+            "evidence": "Removed obsolete test in tests/unit/test_sample.py.",
+            "status": "RESOLVED",
+        }
+    ]
+    checked = verify_resolutions(res_test_removed, removal_only_diff, ["tests/unit/test_sample.py"])
+    assert checked[0]["status"] == "RESOLVED"
+
+    # End-to-end _enforce_verdict where net PR diff (main..head) lacks the reverted function,
+    # while repo.compare(prior_sha, head_sha) shows it removed cleanly.
+    net_file = MagicMock()
+    net_file.filename = "tests/unit/tools/test_search_tools.py"
+    net_file.patch = "@@ -1,0 +1,2 @@\n+def test_kept_case():\n+    assert True\n"
+
+    inc_file = MagicMock()
+    inc_file.filename = "tests/unit/tools/test_search_tools.py"
+    inc_file.patch = "@@ -10,4 +10,0 @@\n-def test_reverted_bootstrap_case():\n-    assert True\n"
+
+    prior_meta = serialize_review_metadata(
+        {
+            "version": 1,
+            "type": "initial",
+            "verdict": "REQUEST_CHANGES",
+            "critical_issues": [
+                {
+                    "path": "tests/unit/tools/test_search_tools.py",
+                    "line": 10,
+                    "description": "Bootstrap test fails when uninstalled/unregistered",
+                }
+            ],
+        }
+    )
+    prior_review = MagicMock()
+    prior_review.user = SimpleNamespace(login="hannibal-hub-agents[bot]")
+    prior_review.commit_id = "sha_prior_round_1"
+    prior_review.state = "CHANGES_REQUESTED"
+    prior_review.body = f"## Review\n{prior_meta}"
+
+    mock_repo = MagicMock()
+    mock_repo.compare.return_value = SimpleNamespace(files=[inc_file])
+
+    mock_pr = MagicMock()
+    mock_pr.number = 999
+    mock_pr.head = SimpleNamespace(sha="sha_head_round_2", repo=mock_repo)
+    mock_pr.base = SimpleNamespace(repo=mock_repo)
+    mock_pr.get_files.return_value = [net_file]
+    mock_pr.get_reviews.return_value = [prior_review]
+    mock_pr.get_review_comments.return_value = []
+
+    sync_payload = json.dumps(
+        {
+            "summary": "Reverted the bootstrap test causing uninstalled/unregistered runner failure.",
+            "verdict": "APPROVE",
+            "resolutions": [
+                {
+                    "item_description": "test_reverted_bootstrap_case fails when uninstalled/unregistered",
+                    "status": "RESOLVED",
+                    "evidence": "Removed `test_reverted_bootstrap_case` from tests/unit/tools/test_search_tools.py.",
+                    "category": "CRITICAL",
+                }
+            ],
+            "critical_issues": [],
+            "minor_suggestions": [],
+            "scorecard": [
+                {"dimension": "Logic & Boundaries", "status": "PASS", "notes": "Clean"},
+                {"dimension": "Concurrency & State", "status": "PASS", "notes": "Clean"},
+                {"dimension": "Security & Secrets", "status": "PASS", "notes": "Clean"},
+                {"dimension": "Contract Integrity", "status": "PASS", "notes": "Clean"},
+                {"dimension": "Test Coverage & Regressions", "status": "PASS", "notes": "Clean"},
+            ],
+            "verified_invariants": [
+                "tests/unit/tools/test_search_tools.py:1: `def test_kept_case():`"
+            ],
+        }
+    )
+
+    state = {
+        "deterministic_contract_scorecard_item": {
+            "dimension": "Contract Integrity",
+            "status": "PASS",
+            "notes": "PASS: Clean.",
+        },
+        "deterministic_test_scorecard_item": {
+            "dimension": "Test Coverage & Regressions",
+            "status": "PASS",
+            "notes": "PASS: Clean.",
+        },
+    }
+    with use_environment(LocalEnvironment(tmp_path)):
+        rendered, verdict, _ = _enforce_verdict(
+            sync_payload,
+            "APPROVE",
+            pr=mock_pr,
+            state=state,
+        )
+
+    assert verdict == "APPROVE"
+    assert '"status":"RESOLVED"' in rendered or "**[RESOLVED]**" in rendered
+    mock_repo.compare.assert_called_once_with("sha_prior_round_1", "sha_head_round_2")

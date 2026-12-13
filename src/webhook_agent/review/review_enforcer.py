@@ -437,12 +437,26 @@ def _finalize_enforced_review(
                 )
                 review_obj.resolutions = []
 
-        if diff_for_grounding and review_obj.resolutions:
+        if review_obj.resolutions:
+            from webhook_agent.github.pr_context import collect_sync_incremental_diff
             from webhook_agent.review.grounding import verify_resolutions
             from webhook_agent.review.schemas import SyncResolutionItem
 
-            grounded_res = verify_resolutions(review_obj.resolutions, diff_for_grounding)
-            review_obj.resolutions = [SyncResolutionItem.model_validate(r) for r in grounded_res]
+            res_diff, res_paths = collect_sync_incremental_diff(
+                pr,
+                bot_reviews=bot_reviews,
+                base_diff=diff_for_grounding,
+                base_paths=changed_paths,
+            )
+            if res_diff:
+                grounded_res = verify_resolutions(
+                    review_obj.resolutions,
+                    res_diff,
+                    res_paths or None,
+                )
+                review_obj.resolutions = [
+                    SyncResolutionItem.model_validate(r) for r in grounded_res
+                ]
 
         enforced_verdict = calculate_sync_verdict(review_obj, emit_log=False)
     else:

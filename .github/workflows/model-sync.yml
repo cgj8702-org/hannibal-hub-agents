@@ -30,18 +30,21 @@ jobs:
 
       - name: Preflight rolling PR branch
         id: preflight
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
         run: python3 .github/scripts/model_sync_pr.py --preflight
 
       - name: Install uv
         if: steps.preflight.outputs.should_run == 'true'
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.1"
+          version: "latest"
           enable-cache: true
+          cache-python: true
 
       - name: Set up Python
         if: steps.preflight.outputs.should_run == 'true'
-        run: uv python install 3.13
+        run: uv python install
 
       - name: Install dependencies
         if: steps.preflight.outputs.should_run == 'true'
@@ -54,21 +57,30 @@ jobs:
           workload_identity_provider: projects/1023782330414/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider
           service_account: webhook-agent-sa@cgj8702-webhook-agent.iam.gserviceaccount.com
 
-      - name: Set up Cloud SDK
+      - name: Fetch Gemini API keys
+        id: secrets
         if: steps.preflight.outputs.should_run == 'true'
-        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+        uses: google-github-actions/get-secretmanager-secrets@bc9c54b29fdffb8a47776820a7d26e77b379d262 # v3.0.0
+        with:
+          secrets: |-
+            webhook_free_key:cgj8702-webhook-agent/WEBHOOK_FREE_KEY
+            webhook_paid_key:cgj8702-webhook-agent/WEBHOOK_PAID_KEY
 
       - name: Run model sync pipeline
         if: steps.preflight.outputs.should_run == 'true'
+        env:
+          WEBHOOK_FREE_KEY: ${{ steps.secrets.outputs.webhook_free_key }}
+          WEBHOOK_PAID_KEY: ${{ steps.secrets.outputs.webhook_paid_key }}
+        run: uv run python dev/model_sync.py pipeline
+
+      - name: Record failure summary
+        if: failure() && steps.preflight.outputs.should_run == 'true'
         run: |
-          set -euo pipefail
-          free_val="$(gcloud secrets versions access latest --secret WEBHOOK_FREE_KEY --project cgj8702-webhook-agent --quiet)"
-          paid_val="$(gcloud secrets versions access latest --secret WEBHOOK_PAID_KEY --project cgj8702-webhook-agent --quiet)"
-          echo "::add-mask::${free_val}"
-          echo "::add-mask::${paid_val}"
-          export WEBHOOK_FREE_KEY="${free_val}"
-          export WEBHOOK_PAID_KEY="${paid_val}"
-          uv run python dev/model_sync.py pipeline
+          {
+            echo "### Model Sync Failed"
+            echo ""
+            echo "Automated \`uv run python dev/model_sync.py pipeline\` or rolling PR publication failed. Inspect step logs above for details."
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Open or update rolling sync PR
         if: steps.preflight.outputs.should_run == 'true'

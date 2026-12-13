@@ -123,15 +123,18 @@ def is_eligible_registry_model(model_entry: dict[str, Any]) -> bool:
 
 
 def _should_include_tier(tier: str, tier_limits: dict[str, Any] | None) -> bool:
-    """Match rate_limit_parser accessibility: exclude tiers whose parsed quota is 0 RPM and 0 RPD."""
+    """Match rate_limit_parser accessibility: exclude tiers whose present quota is non-positive."""
     if not isinstance(tier_limits, dict):
         return True
     tier_data = tier_limits.get(tier)
     if not isinstance(tier_data, dict):
         return True
-    rpm = tier_data.get("rpm", 0)
-    rpd = tier_data.get("rpd", 0.0)
-    return not (rpm == 0 and rpd == 0)
+    rpm = tier_data.get("rpm")
+    rpd = tier_data.get("rpd")
+    tpm = tier_data.get("tpm")
+    if (rpm is not None and rpm <= 0) or (rpd is not None and rpd <= 0):
+        return False
+    return any(isinstance(v, (int, float)) and v > 0 for v in (rpm, rpd, tpm))
 
 
 async def fetch_model_registry() -> bool:
@@ -318,17 +321,28 @@ async def run_pipeline() -> bool:
         LOGGER.error("Aborting agents model sync pipeline because model discovery failed.")
         return False
 
-    # Step 2: Auto-discover and parse Rate Limit PDFs
-    LOGGER.info("Step 2: Ingesting vendor Rate Limit PDFs...")
+    # Step 2: Sync Rate Limits (PDFs + Service Usage Quota API)
+    LOGGER.info("Step 2: Syncing Rate Limits (PDFs + Service Usage Quota API)...")
+    rate_limits_ok = True
     try:
         try:
             from dev.rate_limit_parser import main as parse_rate_limits
+            from dev.rate_limit_parser import sync_service_usage_quotas
         except ImportError:
             from rate_limit_parser import main as parse_rate_limits  # type: ignore[no-redef]
+            from rate_limit_parser import sync_service_usage_quotas  # type: ignore[no-redef]
 
         parse_rate_limits([])
+        if not sync_service_usage_quotas():
+            LOGGER.error("Service Usage quota synchronization returned failure.")
+            rate_limits_ok = False
     except Exception as e:
-        LOGGER.warning(f"Rate limit PDF auto-parse failed or skipped: {e}")
+        LOGGER.error("Rate limit synchronization failed: %s", e)
+        rate_limits_ok = False
+
+    if not rate_limits_ok:
+        LOGGER.error("Aborting agents model sync pipeline because rate limit sync failed.")
+        return False
 
     LOGGER.info("Agents model sync pipeline complete.")
     return True

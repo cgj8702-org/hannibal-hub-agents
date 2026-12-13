@@ -142,7 +142,7 @@ def verify_resolutions(
                         or "test_" in cp
                         or "_test." in cp
                         or cp.endswith("_test.py")
-                    ) and bool(line_text.get(cp)):
+                    ) and (bool(line_text.get(cp)) or bool(removals.get(cp))):
                         evidence_ok = True
                         break
 
