@@ -583,7 +583,14 @@ def test_should_include_tier_and_pipeline_failure_propagation(
 
     assert model_sync._should_include_tier("paid", {"paid": {"tpm": 2_000_000}}) is True
     assert (
+        model_sync._should_include_tier("paid", {"paid": {"rpm": 1000, "tpm": 2_000_000}}) is True
+    )
+    assert (
         model_sync._should_include_tier("free", {"free": {"rpm": 0, "tpm": 0, "rpd": 0.0}}) is False
+    )
+    assert (
+        model_sync._should_include_tier("free", {"free": {"rpm": 0, "tpm": 250_000, "rpd": 10.0}})
+        is False
     )
 
     async def _ok() -> bool:

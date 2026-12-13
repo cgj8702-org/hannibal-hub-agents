@@ -123,18 +123,18 @@ def is_eligible_registry_model(model_entry: dict[str, Any]) -> bool:
 
 
 def _should_include_tier(tier: str, tier_limits: dict[str, Any] | None) -> bool:
-    """Match rate_limit_parser accessibility: exclude tiers whose parsed quota is non-positive."""
+    """Match rate_limit_parser accessibility: exclude tiers whose present quota is non-positive."""
     if not isinstance(tier_limits, dict):
         return True
     tier_data = tier_limits.get(tier)
     if not isinstance(tier_data, dict):
         return True
-    if "rpm" not in tier_data and "rpd" not in tier_data:
-        tpm = tier_data.get("tpm", 0)
-        return bool(isinstance(tpm, (int, float)) and tpm > 0)
-    rpm = tier_data.get("rpm", 0)
-    rpd = tier_data.get("rpd", 0.0)
-    return bool(rpm > 0 and rpd > 0)
+    rpm = tier_data.get("rpm")
+    rpd = tier_data.get("rpd")
+    tpm = tier_data.get("tpm")
+    if (rpm is not None and rpm <= 0) or (rpd is not None and rpd <= 0):
+        return False
+    return any(isinstance(v, (int, float)) and v > 0 for v in (rpm, rpd, tpm))
 
 
 async def fetch_model_registry() -> bool:
