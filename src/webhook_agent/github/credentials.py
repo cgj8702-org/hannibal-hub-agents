@@ -72,7 +72,7 @@ def cache_path_for_installation(installation_id: int) -> Path:
     return cache_dir / f"install_token_{installation_id}.json"
 
 
-def load_cached_token(installation_id: int, min_ttl_seconds: int = 60) -> InstallationToken | None:
+def load_cached_token(installation_id: int, min_ttl_seconds: int = 300) -> InstallationToken | None:
     p = cache_path_for_installation(installation_id)
     if not p.exists():
         return None
