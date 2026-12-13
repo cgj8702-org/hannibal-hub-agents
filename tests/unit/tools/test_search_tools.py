@@ -337,3 +337,36 @@ def test_search_files_single_file_and_safety_guards() -> None:
                 assert "escapes environment boundary" in res_escape["error"]
 
     asyncio.run(_run())
+
+
+def test_run_pytest_supports_pytest_asyncio_and_auto_mode() -> None:
+    """run_pytest must execute both @pytest.mark.asyncio and asyncio_mode=auto tests."""
+    from webhook_agent.tools.search_tools import run_pytest
+
+    async def _run() -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "pyproject.toml").write_text(
+                '[tool.pytest.ini_options]\nasyncio_mode = "auto"\n',
+                encoding="utf-8",
+            )
+            (root / "tests").mkdir()
+            (root / "tests" / "test_async_ops.py").write_text(
+                "import asyncio\n"
+                "import pytest\n\n"
+                "@pytest.mark.asyncio\n"
+                "async def test_marked_async() -> None:\n"
+                "    await asyncio.sleep(0)\n"
+                "    assert True\n\n"
+                "async def test_auto_async() -> None:\n"
+                "    await asyncio.sleep(0)\n"
+                "    assert True\n",
+                encoding="utf-8",
+            )
+            env = LocalEnvironment(root)
+            with use_environment(env):
+                res = await run_pytest(["tests/test_async_ops.py"])
+            assert "PASSED" in res
+            assert "2 passed" in res
+
+    asyncio.run(_run())
