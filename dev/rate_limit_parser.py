@@ -14,9 +14,22 @@ import json
 import logging
 import os
 import re
+import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
+
+import httpx
+
+try:
+    import google.auth
+    from google.auth.exceptions import DefaultCredentialsError
+    from google.auth.transport.requests import Request as GoogleAuthRequest
+except ImportError:
+    google: Any = None  # type: ignore[no-redef]
+    DefaultCredentialsError = Exception  # type: ignore[assignment, misc]
+    GoogleAuthRequest = None  # type: ignore[assignment, misc]
 
 try:
     import pdfplumber
@@ -29,6 +42,41 @@ except ImportError:
     pypdf: Any = None  # type: ignore[no-redef]
 
 logger = logging.getLogger("rate_limit_parser")
+logger.setLevel(logging.INFO)
+if not any(type(handler) is logging.StreamHandler for handler in logger.handlers):
+    _console_handler = logging.StreamHandler(sys.stderr)
+    _console_handler.setLevel(logging.INFO)
+    _console_handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(name)s - %(message)s")
+    )
+    logger.addHandler(_console_handler)
+
+SERVICE_USAGE_QUOTA_URL = (
+    "https://serviceusage.googleapis.com/v1beta1/projects/{project}"
+    "/services/generativelanguage.googleapis.com/consumerQuotaMetrics"
+)
+FREE_REQUESTS_METRIC = "generativelanguage.googleapis.com/generate_content_free_tier_requests"
+FREE_TOKENS_METRIC = (
+    "generativelanguage.googleapis.com/generate_content_free_tier_input_token_count"
+)
+PAID_TOKENS_METRIC = (
+    "generativelanguage.googleapis.com/generate_content_paid_tier_input_token_count"
+)
+
+MODEL_RATE_LIMIT_OVERRIDES: dict[str, str] = {
+    "gemini 3.5 flash lite": "models/gemini-3.5-flash-lite",
+    "gemini-3.5-flash-lite": "models/gemini-3.5-flash-lite",
+    "gemini 3.1 flash lite": "models/gemini-3.1-flash-lite",
+    "gemini-3.1-flash-lite": "models/gemini-3.1-flash-lite",
+    "gemini 3.1 pro": "models/gemini-3.1-pro-preview",
+    "gemini-3.1-pro": "models/gemini-3.1-pro-preview",
+    "gemini 3 flash": "models/gemini-3-flash-preview",
+    "gemini-3-flash": "models/gemini-3-flash-preview",
+    "gemma 4 31b": "models/gemma-4-31b-it",
+    "gemma-4-31b": "models/gemma-4-31b-it",
+    "gemma 4 26b": "models/gemma-4-26b-a4b-it",
+    "gemma-4-26b": "models/gemma-4-26b-a4b-it",
+}
 
 MODEL_MAPPING = {
     "gemini 4 neon": "models/gemini-4-neon",
@@ -322,11 +370,313 @@ def _tier_tpm_sort_key(item: tuple[str, dict[str, Any]]) -> tuple[float, float, 
     return (-tpm, -rpd, -rpm, name)
 
 
+def resolve_model_id_for_rate_limits(
+    raw_name: str,
+    known_models: list[dict[str, Any]],
+    *,
+    overrides: dict[str, str] | None = None,
+) -> str | None:
+    """Resolve a human display name or Service Usage slug against known registry model IDs."""
+    lower_name = " ".join(re.split(r"\s+", raw_name.strip().lower()))
+    if not lower_name:
+        return None
+
+    active_overrides = MODEL_RATE_LIMIT_OVERRIDES if overrides is None else overrides
+    lower_overrides = {k.strip().lower(): v for k, v in active_overrides.items()}
+    if lower_name in lower_overrides:
+        return lower_overrides[lower_name]
+
+    slug_to_id: dict[str, str] = {}
+    display_to_id: dict[str, str] = {}
+
+    for m in known_models:
+        mid = m.get("name")
+        if not mid:
+            continue
+        display = str(m.get("display_name") or "").strip()
+        if display:
+            normalized_display = " ".join(re.split(r"\s+", display.lower()))
+            display_to_id[normalized_display] = mid
+
+        raw_slug = mid.replace("models/", "").lower()
+        slug_to_id[raw_slug] = mid
+        hyphen_slug = raw_slug.replace(".", "-")
+        if hyphen_slug != raw_slug:
+            slug_to_id[hyphen_slug] = mid
+
+    if lower_name in display_to_id:
+        return display_to_id[lower_name]
+
+    slug_dots = re.sub(r"[^a-z0-9.]+", "-", lower_name).strip("-.")
+    slug_hyphens = re.sub(r"[^a-z0-9]+", "-", lower_name).strip("-")
+
+    if slug_dots in slug_to_id:
+        return slug_to_id[slug_dots]
+    if slug_hyphens in slug_to_id:
+        return slug_to_id[slug_hyphens]
+
+    for raw_slug, mid in slug_to_id.items():
+        if (slug_dots and raw_slug.startswith(slug_dots)) or (
+            slug_hyphens and raw_slug.startswith(slug_hyphens)
+        ):
+            return mid
+
+    return None
+
+
+def _parse_quota_limit(raw_val: Any, *, as_float: bool = False) -> int | float:
+    """Convert a Service Usage effectiveLimit string to numeric quota (0 or 1M for -1)."""
+    if raw_val is None or raw_val == "":
+        return 0.0 if as_float else 0
+    val_str = str(raw_val).strip()
+    if val_str == "-1":
+        return 1_000_000.0 if as_float else 1_000_000
+    try:
+        parsed = float(val_str)
+    except ValueError:
+        return 0.0 if as_float else 0
+    return parsed if as_float else int(parsed)
+
+
+def parse_service_usage_quotas(metrics: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Extract Free Tier (RPM, TPM, RPD) and Paid Tier 1 TPM quotas from Service Usage metrics."""
+    by_slug: dict[str, dict[str, Any]] = {}
+
+    def _entry(slug: str) -> dict[str, Any]:
+        return by_slug.setdefault(slug, {})
+
+    for metric_obj in metrics:
+        metric_name = str(metric_obj.get("metric") or "")
+        if metric_name not in (FREE_REQUESTS_METRIC, FREE_TOKENS_METRIC, PAID_TOKENS_METRIC):
+            continue
+
+        for limit in metric_obj.get("consumerQuotaLimits") or []:
+            unit = str(limit.get("unit") or "")
+            is_per_min = unit.startswith("1/min/")
+            is_per_day = unit.startswith("1/d/")
+            if not (is_per_min or is_per_day):
+                continue
+
+            for bucket in limit.get("quotaBuckets") or []:
+                dims = bucket.get("dimensions") or {}
+                model_slug = str(dims.get("model") or "").strip()
+                if not model_slug:
+                    continue
+                if any(k not in ("model",) for k in dims):
+                    continue
+
+                eff = bucket.get("effectiveLimit")
+                entry = _entry(model_slug)
+
+                if metric_name == FREE_REQUESTS_METRIC:
+                    free_block = entry.setdefault("free", {"rpm": 0, "tpm": 0, "rpd": 0.0})
+                    if is_per_min:
+                        free_block["rpm"] = int(_parse_quota_limit(eff, as_float=False))
+                    elif is_per_day:
+                        free_block["rpd"] = float(_parse_quota_limit(eff, as_float=True))
+                elif metric_name == FREE_TOKENS_METRIC and is_per_min:
+                    free_block = entry.setdefault("free", {"rpm": 0, "tpm": 0, "rpd": 0.0})
+                    free_block["tpm"] = int(_parse_quota_limit(eff, as_float=False))
+                elif metric_name == PAID_TOKENS_METRIC and is_per_min and eff is not None:
+                    paid_tpm = int(_parse_quota_limit(eff, as_float=False))
+                    if paid_tpm > 0:
+                        entry["paid_tpm"] = paid_tpm
+
+    return by_slug
+
+
+def _resolve_eligibility_checker() -> Callable[[dict[str, Any]], bool]:
+    """Load dev.model_sync.is_eligible_registry_model with standalone script fallback."""
+    for mod_name in ("dev.model_sync", "model_sync"):
+        try:
+            mod = importlib.import_module(mod_name)
+            checker = getattr(mod, "is_eligible_registry_model", None)
+            if callable(checker):
+                return cast(Callable[[dict[str, Any]], bool], checker)
+        except ImportError:
+            continue
+    return lambda _entry: True
+
+
+def apply_service_usage_quotas(
+    models_json: dict[str, Any],
+    quota_map: dict[str, dict[str, Any]],
+) -> tuple[dict[str, Any], bool]:
+    """Merge live Free Tier and Paid Tier TPM Service Usage quotas into gemini_models payload.
+
+    Preserves any existing PDF-sourced Paid RPM/RPD values untouched.
+    """
+    updated = copy.deepcopy(models_json)
+    models = updated.get("models", [])
+    before_models = copy.deepcopy(models)
+
+    resolved_quotas: dict[str, dict[str, Any]] = {}
+    resolved_exactness: dict[str, bool] = {}
+    known_slugs = {
+        str(m.get("name") or "").replace("models/", "").lower(): m.get("name")
+        for m in models
+        if m.get("name")
+    }
+    override_keys = {k.strip().lower() for k in MODEL_RATE_LIMIT_OVERRIDES}
+
+    for slug, info in quota_map.items():
+        mid = resolve_model_id_for_rate_limits(slug, models, overrides=MODEL_RATE_LIMIT_OVERRIDES)
+        if not mid:
+            continue
+        norm_slug = slug.strip().lower()
+        is_exact = norm_slug in override_keys or norm_slug in known_slugs
+        if mid not in resolved_quotas or (is_exact and not resolved_exactness.get(mid, False)):
+            resolved_quotas[mid] = info
+            resolved_exactness[mid] = is_exact
+
+    for m in models:
+        mid = m.get("name")
+        if not mid or mid not in resolved_quotas:
+            continue
+        info = resolved_quotas[mid]
+        rate_limits = copy.deepcopy(m.get("rate_limits") or {})
+
+        if "free" in info:
+            free_l = dict(info["free"])
+            rate_limits["free"] = {
+                "rpm": int(free_l.get("rpm", 0)),
+                "tpm": int(free_l.get("tpm", 0)),
+                "rpd": float(free_l.get("rpd", 0.0)),
+            }
+            if "accessible_tiers" in m:
+                accessible = list(m.get("accessible_tiers", []))
+                has_free = rate_limits["free"]["rpm"] > 0 and rate_limits["free"]["rpd"] > 0.0
+                if has_free and "free" not in accessible:
+                    accessible.append("free")
+                elif not has_free and "free" in accessible:
+                    accessible.remove("free")
+                m["accessible_tiers"] = accessible
+
+        if "paid_tpm" in info and info["paid_tpm"] > 0:
+            paid_l = dict(rate_limits.get("paid") or {})
+            paid_l["tpm"] = int(info["paid_tpm"])
+            rate_limits["paid"] = paid_l
+            if "accessible_tiers" in m:
+                accessible = list(m.get("accessible_tiers", []))
+                if "paid" not in accessible:
+                    accessible.append("paid")
+                m["accessible_tiers"] = accessible
+
+        if rate_limits:
+            m["rate_limits"] = rate_limits
+
+    is_eligible = _resolve_eligibility_checker()
+    eligible_models = [m for m in models if is_eligible(m)]
+    sorted_models = sort_models_by_tpm(eligible_models)
+    changed = sorted_models != before_models
+    updated["models"] = sorted_models
+    if changed:
+        updated["updated_at"] = datetime.now(tz=UTC).isoformat()
+    return updated, changed
+
+
+def fetch_service_usage_quotas(project_id: str | None = None) -> dict[str, dict[str, Any]] | None:
+    """Query live Service Usage quotas for generativelanguage.googleapis.com using ADC."""
+    if google is None or GoogleAuthRequest is None:
+        logger.info("google-auth not available; skipping Service Usage quota sync.")
+        return None
+
+    target_project = (
+        project_id
+        or os.environ.get("WEBHOOK_PAID_PROJECT")
+        or os.environ.get("GCP_PROJECT_ID")
+        or "cgj8702-webhook-agent"
+    ).strip()
+
+    try:
+        creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+        creds.refresh(GoogleAuthRequest())
+    except DefaultCredentialsError:
+        logger.info("GCP ADC unavailable; skipping Service Usage quota sync.")
+        return None
+    except Exception as exc:
+        logger.warning("Failed to refresh GCP ADC for Service Usage quota sync: %s", exc)
+        return None
+
+    if not creds.token:
+        logger.warning("Empty GCP access token; skipping Service Usage quota sync.")
+        return None
+
+    url = SERVICE_USAGE_QUOTA_URL.format(project=target_project)
+    headers = {
+        "Authorization": f"Bearer {creds.token}",
+        "X-Goog-User-Project": target_project,
+    }
+    all_metrics: list[dict[str, Any]] = []
+    page_token: str | None = None
+
+    with httpx.Client(timeout=30.0) as client:
+        while True:
+            params: dict[str, Any] = {"pageSize": 200}
+            if page_token:
+                params["pageToken"] = page_token
+            resp = client.get(url, headers=headers, params=params)
+            resp.raise_for_status()
+            payload = resp.json()
+            all_metrics.extend(payload.get("metrics") or [])
+            page_token = payload.get("nextPageToken")
+            if not page_token:
+                break
+
+    return parse_service_usage_quotas(all_metrics)
+
+
+def sync_service_usage_quotas(
+    root_dir: Path | None = None,
+    project_id: str | None = None,
+) -> bool:
+    """Sync live Free Tier (RPM/TPM/RPD) and Paid Tier TPM quotas into gemini_models.json."""
+    resolved_root = root_dir or Path(__file__).resolve().parents[1]
+    src_registry_path = (
+        resolved_root / "src" / "webhook_agent" / "assets" / "registries" / "gemini_models.json"
+    )
+    root_registry_path = resolved_root / "assets" / "registries" / "gemini_models.json"
+    registry_path = src_registry_path if src_registry_path.exists() else root_registry_path
+
+    if not registry_path.exists():
+        logger.info("Registry %s not found; skipping Service Usage quota sync.", registry_path)
+        return True
+
+    try:
+        quota_map = fetch_service_usage_quotas(project_id=project_id)
+    except Exception as exc:
+        logger.error("Service Usage quota sync failed: %s", exc)
+        return False
+
+    if not quota_map:
+        return True
+
+    models_json = json.loads(registry_path.read_text(encoding="utf-8"))
+    updated_json, changed = apply_service_usage_quotas(models_json, quota_map)
+    if not changed:
+        serialized = registry_path.read_text(encoding="utf-8")
+        if src_registry_path.exists() and root_registry_path != src_registry_path:
+            _write_if_changed(root_registry_path, serialized)
+        logger.info(
+            "Service Usage quotas in %s already up-to-date. Skipping write.",
+            registry_path.name,
+        )
+        return True
+
+    serialized = json.dumps(updated_json, indent=2)
+    _write_if_changed(registry_path, serialized)
+    if registry_path == src_registry_path and root_registry_path != src_registry_path:
+        _write_if_changed(root_registry_path, serialized)
+    logger.info("Synced live Service Usage quotas into %s.", registry_path.name)
+    return True
+
+
 def main(args_list: list[str] | None = None) -> None:
     """CLI entrypoint for processing rate limit PDFs."""
-    logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s - %(message)s"
-    )
+    if not logging.getLogger().handlers and not logger.handlers:
+        logging.basicConfig(
+            level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s - %(message)s"
+        )
     parser = argparse.ArgumentParser(description="Parse Webhook Rate Limit PDFs")
     parser.add_argument("pdf_files", nargs="*", help="Optional explicit PDF file paths")
     parser.add_argument("--output", help="Optional explicit output JSON path")
@@ -460,17 +810,8 @@ def main(args_list: list[str] | None = None) -> None:
             existing_model_ids.add(mid)
 
     # Filter models list during synthesis using eligibility rules
-    try:
-        from dev.model_sync import is_eligible_registry_model
-    except ImportError:
-        try:
-            from model_sync import is_eligible_registry_model  # type: ignore[import-not-found, no-redef]
-        except ImportError:
-
-            def is_eligible_registry_model(model_entry: dict[str, Any]) -> bool:
-                return True
-
-    eligible_models = [m for m in models_list if is_eligible_registry_model(m)]
+    is_eligible = _resolve_eligibility_checker()
+    eligible_models = [m for m in models_list if is_eligible(m)]
 
     # 4. Feature 3: Sorting the models in the final src file by TPM
     sorted_models = sort_models_by_tpm(eligible_models)
