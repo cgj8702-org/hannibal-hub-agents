@@ -460,15 +460,35 @@ class TestImpactAnalyzer:
             rel_parts = rel_parts[1:]
 
         # 1. Check mirrored & root paths under both tests/ and test/ (singular & plural)
+        stem_prefixes = [snake_stem]
+        if snake_stem.endswith("s") and len(snake_stem) > 3:
+            stem_prefixes.append(snake_stem[:-1])
+        prefix_alt = "|".join(re.escape(p) for p in stem_prefixes)
+        split_pattern = re.compile(rf"^test_(?:{prefix_alt})(?:_.*)?\.py$")
+        mirrored_dirs: list[Path] = []
+
         for test_root_name in ("tests/unit", "tests", "test/unit", "test"):
             test_root = Path(test_root_name)
             if rel_parts and rel_parts[0] == "webhook_agent":
                 sub_parts = rel_parts[1:]
+                sub_dir = test_root.joinpath(*sub_parts[:-1])
+                mirrored_dirs.append(sub_dir)
                 for filename in target_filenames:
-                    _add_if_exists(test_root.joinpath(*sub_parts[:-1]) / filename)
+                    _add_if_exists(sub_dir / filename)
+            pkg_dir = test_root.joinpath(*rel_parts[:-1])
+            mirrored_dirs.append(pkg_dir)
             for filename in target_filenames:
-                _add_if_exists(test_root.joinpath(*rel_parts[:-1]) / filename)
+                _add_if_exists(pkg_dir / filename)
                 _add_if_exists(test_root / filename)
+
+        # Include split test files (e.g. test_writeback_policy_rules.py, test_prompt_budget.py)
+        # colocated in the mirrored test subpackage even when test_<stem>.py already matched.
+        for candidate_dir in mirrored_dirs:
+            full_dir = self.repo_root / candidate_dir
+            if full_dir.is_dir():
+                for child in sorted(full_dir.iterdir()):
+                    if child.is_file() and split_pattern.match(child.name.lower()):
+                        _add_if_exists(candidate_dir / child.name)
 
         # Also check colocated test files in the same directory as the source file
         for filename in target_filenames:
@@ -477,7 +497,6 @@ class TestImpactAnalyzer:
         # 2. Recursive case-insensitive search under tests/ and test/ if nothing matched directly
         if not candidates:
             skip_dirs = {".git", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache"}
-            split_pattern = re.compile(rf"^test_{re.escape(snake_stem)}(?:_.*)?\.py$")
             split_matches: list[str] = []
 
             for root_name in ("tests", "test"):

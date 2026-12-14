@@ -328,14 +328,14 @@ def calculate_strict_verdict(review: CodeReviewResponse, *, emit_log: bool = Tru
                 )
             return "REQUEST_CHANGES"
 
-    has_unverified_or_warning = False
+    has_unverified = False
     for sc in getattr(review, "scorecard", []) or []:
         sc_status = (getattr(sc, "status", "") or "").upper()
-        if sc_status in ("WARN", "UNKNOWN", "ERROR"):
-            has_unverified_or_warning = True
+        if sc_status in ("UNKNOWN", "ERROR"):
+            has_unverified = True
             if emit_log:
                 logger.info(
-                    "Scorecard dimension has unverified or warning status (%s): %s",
+                    "Scorecard dimension has unverified/error status (%s): %s",
                     sc_status,
                     sc.dimension,
                 )
@@ -343,7 +343,7 @@ def calculate_strict_verdict(review: CodeReviewResponse, *, emit_log: bool = Tru
     if getattr(review, "verdict", None) == "REQUEST_CHANGES":
         return "REQUEST_CHANGES"
 
-    if has_unverified_or_warning or bool(getattr(review, "unverified_claims", None)):
+    if has_unverified or bool(getattr(review, "unverified_claims", None)):
         return "COMMENT"
 
     if getattr(review, "verdict", None) == "COMMENT":
@@ -384,14 +384,14 @@ def calculate_sync_verdict(review: SyncReviewResponse, *, emit_log: bool = True)
         if r.status == "UNRESOLVED" and getattr(r, "category", "CRITICAL") != "CRITICAL"
     ]
 
-    has_unverified_or_warning = False
+    has_unverified = False
     for sc in getattr(review, "scorecard", []) or []:
         sc_status = (getattr(sc, "status", "") or "").upper()
-        if sc_status in ("WARN", "UNKNOWN", "ERROR"):
-            has_unverified_or_warning = True
+        if sc_status in ("UNKNOWN", "ERROR"):
+            has_unverified = True
             if emit_log:
                 logger.info(
-                    "Sync scorecard dimension has unverified or warning status (%s): %s",
+                    "Sync scorecard dimension has unverified/error status (%s): %s",
                     sc_status,
                     sc.dimension,
                 )
@@ -399,11 +399,11 @@ def calculate_sync_verdict(review: SyncReviewResponse, *, emit_log: bool = True)
     if getattr(review, "verdict", None) == "REQUEST_CHANGES":
         return "REQUEST_CHANGES"
 
-    # Unresolved non-critical items, new minor suggestions, warnings, or unverified claims strictly block APPROVE.
+    # Unresolved non-critical items, unverified dimensions/claims, or explicit COMMENT block APPROVE.
+    # Advisory WARN rows and non-blocking minor_suggestions alone do not block APPROVE.
     if (
         unresolved_non_critical
-        or len(getattr(review, "minor_suggestions", []) or []) > 0
-        or has_unverified_or_warning
+        or has_unverified
         or bool(getattr(review, "unverified_claims", None))
         or getattr(review, "verdict", None) == "COMMENT"
     ):
@@ -799,9 +799,9 @@ def render_code_review_markdown(
         ]
     )
 
-    # Section 7: Unverified Claims & Residual Uncertainty
+    # Section 7: Residual Uncertainty & Context Gaps
     markdown_parts.extend(
-        _build_section_8_lines(
+        _build_section_7_lines(
             review.unverified_claims,
             review.context_gaps,
         )
@@ -859,11 +859,11 @@ def render_code_review_markdown(
     return f"{rendered_body}\n\n{metadata_comment}\n"
 
 
-def _build_section_8_lines(
+def _build_section_7_lines(
     unverified_claims: list[str],
     context_gaps: list[str],
 ) -> list[str]:
-    """Build Section 8 markdown lines for residual uncertainty and context gaps."""
+    """Build Section 7 markdown lines for residual uncertainty and context gaps."""
     gap_lines = [f"* {claim}" for claim in unverified_claims]
     if context_gaps:
         gaps_str = ", ".join(context_gaps)
@@ -872,10 +872,13 @@ def _build_section_8_lines(
         "",
         "---",
         "",
-        "### 8. Residual Uncertainty & Context Gaps",
+        "### 7. Residual Uncertainty & Context Gaps",
         "",
         "\n".join(gap_lines) if gap_lines else "_None recorded._",
     ]
+
+
+_build_section_8_lines = _build_section_7_lines
 
 
 def render_sync_review_markdown(
@@ -1045,7 +1048,7 @@ def render_sync_review_markdown(
 
     # Section 7: Residual Uncertainty & Context Gaps
     markdown_parts.extend(
-        _build_section_8_lines(
+        _build_section_7_lines(
             review.unverified_claims,
             review.context_gaps,
         )

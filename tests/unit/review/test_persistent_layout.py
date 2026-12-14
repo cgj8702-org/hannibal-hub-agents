@@ -1,7 +1,7 @@
-"""Unit tests for persistent 8-section Markdown layout.
+"""Unit tests for persistent 7-section Markdown layout.
 
 Validates that:
-1. All 8 sections are always rendered in fixed order 1..8 for CodeReviewResponse and SyncReviewResponse.
+1. All 7 sections are always rendered in fixed order 1..7 for CodeReviewResponse and SyncReviewResponse.
 2. Empty sections render neutral '_None recorded._' or '_Initial review round; no prior resolutions._'.
 3. Section numbering never shifts or vanishes between rounds.
 4. Legacy markdown parsing can round-trip reviews rendered in the persistent layout.
@@ -28,7 +28,7 @@ pytestmark = [pytest.mark.unit, pytest.mark.webhook_agent, pytest.mark.guardrail
 
 
 def test_code_review_renders_all_8_sections_when_empty() -> None:
-    """render_code_review_markdown renders all 8 sections in order even when empty."""
+    """render_code_review_markdown renders all 7 sections in order even when empty."""
     cr = CodeReviewResponse(
         executive_summary="Empty review implementation.",
         scorecard=[],
@@ -49,12 +49,12 @@ def test_code_review_renders_all_8_sections_when_empty() -> None:
     assert "#### 🟡 Suggestions & Maintainability\n_None recorded._" in md
     assert "### 5. Potential Risks & Edge Cases\n\n_None recorded._" in md
     assert "### 6. Verified Invariants\n\n_None recorded._" in md
-    assert "### 8. Residual Uncertainty & Context Gaps\n\n_None recorded._" in md
+    assert "### 7. Residual Uncertainty & Context Gaps\n\n_None recorded._" in md
     assert "Semantic Invariants" not in md
 
 
 def test_sync_review_renders_all_8_sections_when_empty() -> None:
-    """render_sync_review_markdown renders all 8 sections in order even when empty."""
+    """render_sync_review_markdown renders all 7 sections in order even when empty."""
     sr = SyncReviewResponse(
         summary="Empty sync update.",
         resolutions=[],
@@ -75,12 +75,12 @@ def test_sync_review_renders_all_8_sections_when_empty() -> None:
     assert "#### 🟡 Suggestions & Maintainability\n_None recorded._" in md
     assert "### 5. Potential Risks & Edge Cases\n\n_None recorded._" in md
     assert "### 6. Verified Invariants\n\n_None recorded._" in md
-    assert "### 8. Residual Uncertainty & Context Gaps\n\n_None recorded._" in md
+    assert "### 7. Residual Uncertainty & Context Gaps\n\n_None recorded._" in md
     assert "Semantic Invariants" not in md
 
 
 def test_section_numbering_invariant_between_full_and_sparse_reviews() -> None:
-    """Section numbers 1..8 stay strictly invariant regardless of section content."""
+    """Section numbers 1..7 stay strictly invariant regardless of section content."""
     sr_sparse = SyncReviewResponse(
         summary="Sparse sync review.",
         resolutions=[
@@ -100,9 +100,9 @@ def test_section_numbering_invariant_between_full_and_sparse_reviews() -> None:
     pos4 = md.index("### 4. New Findings (Introduced in Update)")
     pos5 = md.index("### 5. Potential Risks & Edge Cases")
     pos6 = md.index("### 6. Verified Invariants")
-    pos8 = md.index("### 8. Residual Uncertainty & Context Gaps")
+    pos7 = md.index("### 7. Residual Uncertainty & Context Gaps")
 
-    assert pos1 < pos2 < pos3 < pos4 < pos5 < pos6 < pos8
+    assert pos1 < pos2 < pos3 < pos4 < pos5 < pos6 < pos7
 
 
 def test_legacy_parser_round_trips_persistent_layout() -> None:

@@ -272,3 +272,21 @@ index 1111111..2222222 100644
     scanner = TautologyScanner(repo_root=tmp_path)
     report = scanner.scan_diff(diff)
     assert len(report.findings) == 0
+
+
+def test_tautology_scanner_allows_repeated_function_call_identity_assertion() -> None:
+    """Calling a factory/cache function twice (assert fn(x) is fn(x)) tests singleton identity, not a tautology."""
+    scanner = TautologyScanner()
+    code = """
+def test_singleton_factory():
+    assert _review_lock("owner/repo#99") is _review_lock("owner/repo#99")
+    assert get_client("a") == get_client("a")
+
+def test_self_variable_tautology():
+    lock1 = _review_lock("owner/repo#99")
+    assert lock1 is lock1
+"""
+    findings = scanner.scan_code(code)
+    assert len(findings) == 1
+    assert findings[0].test_name == "test_self_variable_tautology"
+    assert findings[0].finding_type == "VACUOUS_ASSERTION"

@@ -437,3 +437,57 @@ def test_security_scanner_allows_compare_digest_and_non_secret_equality() -> Non
         assert report.findings == []
         item = evaluate_security_integrity(report)
         assert item.status == "PASS"
+
+
+def test_security_scanner_exempts_prompt_prose_env_var_names_and_workflow_pins() -> None:
+    """Prompt prose mentioning raw payload, uppercase env-var keys, and pinned GHA SHAs must not FAIL."""
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    diff = (
+        "--- a/src/webhook_agent/core/prompts.py\n"
+        "+++ b/src/webhook_agent/core/prompts.py\n"
+        "@@ -88,1 +88,2 @@\n"
+        '+RULE = "Never log raw payload or unredacted token values."\n'
+        "--- a/src/webhook_agent/models/rate_limiter.py\n"
+        "+++ b/src/webhook_agent/models/rate_limiter.py\n"
+        "@@ -165,1 +165,2 @@\n"
+        '+env_var = "WEBHOOK_PAID_KEY" if tier == "paid" else "WEBHOOK_FREE_KEY"\n'
+        "--- a/.github/workflows/model-sync.yml\n"
+        "+++ b/.github/workflows/model-sync.yml\n"
+        "@@ -54,1 +54,2 @@\n"
+        "+  uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0\n"
+    )
+    with TemporaryDirectory() as tmpdir:
+        repo = Path(tmpdir)
+        scanner = SecurityScanner(repo_root=repo)
+        report = scanner.scan(
+            diff_text=diff,
+            changed_files=[
+                "src/webhook_agent/core/prompts.py",
+                "src/webhook_agent/models/rate_limiter.py",
+                ".github/workflows/model-sync.yml",
+            ],
+        )
+        proven = [f for f in report.findings if f.confidence == "PROVEN" and not f.is_exempt]
+        assert proven == []
+        item = evaluate_security_integrity(report)
+        assert item.status != "FAIL"
+
+    # Real logging call with raw payload must still trigger PROVEN CRITICAL
+    real_log_diff = (
+        "--- a/src/webhook_agent/worker.py\n"
+        "+++ b/src/webhook_agent/worker.py\n"
+        "@@ -10,1 +10,2 @@\n"
+        '+logger.info("Debug raw payload: %s", raw_body)\n'
+    )
+    with TemporaryDirectory() as tmpdir:
+        scanner = SecurityScanner(repo_root=Path(tmpdir))
+        report = scanner.scan(
+            diff_text=real_log_diff,
+            changed_files=["src/webhook_agent/worker.py"],
+        )
+        assert any(
+            f.rule_id == "security:unredacted_payload_logging" and f.confidence == "PROVEN"
+            for f in report.findings
+        )

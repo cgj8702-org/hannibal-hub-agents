@@ -6,15 +6,45 @@ Verifies resolution claims against current code diff and removal hunks.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
 from webhook_agent.tools.diff_tools import walk_right_side
 
-from .citations import bare_path
+from .citations import _IDENTIFIER_RE, _PATH_RE, _STOPWORDS, bare_path
 from .heuristics import extract_bare_symbols, extract_cited_paths, extract_cited_symbols
 
 logger = logging.getLogger("webhook_agent.review.grounding.resolutions")
+
+_LINE_REF_RE = re.compile(r"(?:\b(?:lines?|L)|:)(\d+)(?:\s*-\s*(\d+))?", re.IGNORECASE)
+_CODE_FRAGMENT_RE = re.compile(r"\(([^()\n]{2,160})\)|'([^'\n]{2,160})'|\"([^\"\n]{2,160})\"")
+
+
+def _extract_cited_line_numbers(text: str) -> set[int]:
+    """Extract individual line numbers and small ranges cited in resolution text."""
+    lines: set[int] = set()
+    for m in _LINE_REF_RE.finditer(text or ""):
+        start = int(m.group(1))
+        end = int(m.group(2)) if m.group(2) else start
+        if end >= start and (end - start) <= 200:
+            lines.update(range(start, end + 1))
+        else:
+            lines.add(start)
+    return lines
+
+
+def _extract_fragment_tokens(evidence: str, excluded_tokens: set[str]) -> set[str]:
+    """Extract code-like identifier tokens from parenthesized or quoted evidence fragments."""
+    cleaned = re.sub(_PATH_RE, " ", evidence or "")
+    tokens: set[str] = set()
+    for m in _CODE_FRAGMENT_RE.finditer(cleaned):
+        frag = m.group(1) or m.group(2) or m.group(3) or ""
+        for ident in _IDENTIFIER_RE.findall(frag):
+            low = ident.lower()
+            if low not in _STOPWORDS and low not in excluded_tokens:
+                tokens.add(low)
+    return tokens
 
 
 def parse_removal_hunks(diff_text: str) -> dict[str, list[str]]:
@@ -145,6 +175,34 @@ def verify_resolutions(
                     ) and (bool(line_text.get(cp)) or bool(removals.get(cp))):
                         evidence_ok = True
                         break
+
+            # Accept unbackticked code fixes that cite valid modified paths along with
+            # matching diff line anchors or parenthesized/quoted diff code tokens.
+            if not evidence_ok and matched_target_files:
+                path_added_text = " ".join(
+                    txt for cp in matched_target_files for txt in line_text.get(cp, {}).values()
+                ).lower()
+                path_removed_text = " ".join(
+                    line for cp in matched_target_files for line in removals.get(cp, [])
+                ).lower()
+                path_anchors: set[int] = set()
+                for cp in matched_target_files:
+                    path_anchors.update(anchors.get(cp, set()))
+
+                cited_lines = _extract_cited_line_numbers(combined_text)
+                path_parts = {
+                    part.lower()
+                    for cp in matched_target_files
+                    for part in cp.replace("/", ".").split(".")
+                    if part
+                }
+                frag_tokens = _extract_fragment_tokens(ev, excluded_tokens=path_parts)
+                frag_matches_diff = any(
+                    tok in path_added_text or tok in path_removed_text for tok in frag_tokens
+                )
+                line_overlaps_diff = bool(cited_lines & path_anchors)
+                if frag_matches_diff and (line_overlaps_diff or len(frag_tokens) >= 2):
+                    evidence_ok = True
 
         if not path_ok or not evidence_ok:
             logger.info(

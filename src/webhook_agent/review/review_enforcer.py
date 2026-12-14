@@ -220,7 +220,7 @@ def _is_workspace_present() -> bool:
 
 
 def _has_review_findings_or_warnings(obj: Any) -> bool:
-    """Return True if a review response has non-empty actionable issues, warnings, risks, or unverified claims."""
+    """Return True if a review response has issues, unverified dimensions, or actionable risks."""
     if not obj:
         return False
     if getattr(obj, "critical_issues", None):
@@ -239,7 +239,7 @@ def _has_review_findings_or_warnings(obj: Any) -> bool:
     scorecard = getattr(obj, "scorecard", []) or []
     for sc in scorecard:
         sc_status = getattr(sc, "status", "")
-        if sc_status in ("WARN", "FAIL", "UNKNOWN", "ERROR"):
+        if sc_status in ("FAIL", "UNKNOWN", "ERROR"):
             return True
     return False
 

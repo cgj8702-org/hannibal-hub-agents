@@ -1327,3 +1327,36 @@ def test_evidence_quote_in_diff_matches_multiline_parenthesized_calls() -> None:
         norm_diff,
         compact_diff,
     )
+
+
+def test_verify_resolutions_accepts_unbackticked_code_snippet_and_line_range() -> None:
+    """verify_resolutions preserves RESOLVED when evidence cites modified path, lines, and diff code tokens."""
+    from webhook_agent.review.grounding import verify_resolutions
+
+    diff = (
+        "--- a/src/webhook_agent/core/tool_output_pruning.py\n"
+        "+++ b/src/webhook_agent/core/tool_output_pruning.py\n"
+        "@@ -70,3 +70,8 @@\n"
+        '+    response = getattr(fr, "response", None)\n'
+        "+    if response is None:\n"
+        "+        continue\n"
+        "@@ -101,3 +106,6 @@\n"
+        "+    try:\n"
+        "+        pass\n"
+        "+    except Exception as exc:\n"
+        "+        return 0\n"
+    )
+    res_items = [
+        {
+            "item_description": "Defensive attribute access and exception handling in pruning execution",
+            "status": "RESOLVED",
+            "evidence": (
+                'src/webhook_agent/core/tool_output_pruning.py:70-74 (response = getattr(fr, "response", None)) '
+                "and lines 106-112 (try...except Exception as exc:)"
+            ),
+            "category": "SUGGESTION",
+        }
+    ]
+    checked = verify_resolutions(res_items, diff, ["src/webhook_agent/core/tool_output_pruning.py"])
+    assert len(checked) == 1
+    assert checked[0]["status"] == "RESOLVED"
