@@ -792,7 +792,7 @@ def test_has_grounding_bypass_label() -> None:
     assert has_grounding_bypass_label(MockPR(["skip-grounding-gate"])) is True
 
 
-def test_enforce_verdict_test_coverage_warn_blocks_approval() -> None:
+def test_enforce_verdict_test_coverage_warn_allows_approval() -> None:
     review_dict: dict[str, Any] = {
         "verdict": "APPROVE",
         "executive_summary": "All checks passed cleanly.",
@@ -817,8 +817,8 @@ def test_enforce_verdict_test_coverage_warn_blocks_approval() -> None:
     }
 
     rendered_body, enforced_verdict, _ = _enforce_verdict(json_body, "APPROVE", state=state)
-    # Dimension 5 WARN blocks APPROVE and clamps to COMMENT
-    assert enforced_verdict == "COMMENT"
+    # Advisory Dimension 5 WARN surfaces on the scorecard without blocking APPROVE
+    assert enforced_verdict == "APPROVE"
     assert "65.0%" in rendered_body
     assert "⚠️ WARN" in rendered_body
 

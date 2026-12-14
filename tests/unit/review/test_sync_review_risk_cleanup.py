@@ -230,12 +230,12 @@ def test_sync_review_renders_context_gaps_in_section_8_and_allows_approve() -> N
     sync_obj = SyncReviewResponse.model_validate(data)
     assert calculate_sync_verdict(sync_obj) == "APPROVE"
     md = sync_obj.to_markdown(verdict="APPROVE")
-    assert "### 8. Residual Uncertainty & Context Gaps" in md
+    assert "### 7. Residual Uncertainty & Context Gaps" in md
     assert "* **Context Gaps:** Offline pytest run only; Cloud Run not deployed." in md
 
 
 def test_sync_review_without_prior_reviews_preserves_risks_and_context_gaps() -> None:
-    """Fallback to initial layout when has_prior_reviews=False must not drop Section 5 or Section 8 context_gaps."""
+    """Fallback to initial layout when has_prior_reviews=False must not drop Section 5 or Section 7 context_gaps."""
     from webhook_agent.review.formatter import render_sync_review_markdown
 
     sync_obj = SyncReviewResponse.model_validate(
@@ -262,7 +262,7 @@ def test_sync_review_without_prior_reviews_preserves_risks_and_context_gaps() ->
     md = render_sync_review_markdown(sync_obj, verdict="APPROVE", has_prior_reviews=False)
     assert "### 5. Potential Risks & Edge Cases" in md
     assert "Cold start latency budget assumes <2s." in md
-    assert "### 8. Residual Uncertainty & Context Gaps" in md
+    assert "### 7. Residual Uncertainty & Context Gaps" in md
     assert "* **Context Gaps:** Mocked GitHub client only." in md
 
 

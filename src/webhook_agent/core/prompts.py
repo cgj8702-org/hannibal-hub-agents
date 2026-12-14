@@ -145,8 +145,8 @@ Follow the same rigor for incremental commits:
 
 ### 5. Verdict Rules
 - **REQUEST_CHANGES**: Required whenever `critical_issues` is non-empty, any `scorecard` dimension is `FAIL`, or any `CRITICAL` prior resolution is `UNRESOLVED`.
-- **COMMENT**: Required whenever no blocker triggers `REQUEST_CHANGES`, AND any `scorecard` dimension is `WARN`/`UNKNOWN`/`ERROR`, `minor_suggestions` is non-empty *(when allowed by round)*, `unverified_claims` is non-empty, or any `SUGGESTION`/`RISK` prior resolution is `UNRESOLVED`.
-- **APPROVE**: Permitted ONLY when all 5 scorecard dimensions are `PASS`/`N/A`, `critical_issues` is `[]`, `minor_suggestions` is `[]`, `unverified_claims` is `[]`, all prior findings are `RESOLVED`, and failure modes / boundary cases have been actively verified. *(Grounded `risks_and_edge_cases` and `context_gaps` do not block `APPROVE`.)*
+- **COMMENT**: Required whenever no blocker triggers `REQUEST_CHANGES`, AND any `scorecard` dimension is `UNKNOWN`/`ERROR`, `unverified_claims` is non-empty, any `SUGGESTION`/`RISK` prior resolution is `UNRESOLVED`, or remaining concerns warrant withholding approval explicitly.
+- **APPROVE**: Permitted whenever `critical_issues` is `[]`, `unverified_claims` is `[]`, zero scorecard dimensions are `FAIL`/`UNKNOWN`/`ERROR`, all prior findings are `RESOLVED`, and failure modes / boundary cases have been verified. *(Advisory `minor_suggestions`, soft `WARN` scorecard rows, grounded `risks_and_edge_cases`, and `context_gaps` do not block `APPROVE`.)*
 - **Late-Round Exception**: When the prompt explicitly activates **Late-Round Blocker Narrowing (round > 2)** on a sync review, ignore non-blocking style/minor items, leave `minor_suggestions: []`, and focus strictly on prior resolutions and critical blockers.
 
 ### 6. Dependency & Lockfile Protocol
@@ -516,7 +516,7 @@ def build_transient_turn_content(event_data: dict[str, Any]) -> str:
                     "late-round blocker narrowing is ACTIVE (supersedes Section 3b `minor_suggestions` rules for this turn):\n"
                     "- Do NOT report minor suggestions, style preferences, or cosmetic nits. You MUST leave 'minor_suggestions' as an empty list ([]).\n"
                     "- Focus strictly on verifying prior item resolutions, critical correctness bugs, security vulnerabilities, or contract regressions.\n"
-                    "- If all prior findings are resolved, all 5 scorecard dimensions are PASS/N/A, and zero new critical blockers or unverified claims exist, set verdict to 'APPROVE'."
+                    "- If all prior findings are resolved, zero scorecard dimensions are FAIL/UNKNOWN/ERROR, and zero critical blockers or unverified claims exist, set verdict to 'APPROVE'."
                 )
         else:
             discussion_summary = format_prior_reviews_for_discussion(

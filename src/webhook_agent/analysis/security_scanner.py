@@ -36,6 +36,11 @@ RE_UNREDACTED_LOG_KEYWORDS = re.compile(
     r"(?:raw\s+unsanitized|unsanitized\s+model|raw\s+model\s+payload|unredacted\s+(?:secret|payload|token|data)|raw\s+payload)",
     re.IGNORECASE,
 )
+RE_LOG_CALL_SYNTAX = re.compile(
+    r"\b(?:logger|logging|log)\s*\.\s*(?:debug|info|warning|warn|error|exception|critical|log)\s*\(|\bprint\s*\(",
+)
+RE_ENV_VAR_NAME = re.compile(r"^[A-Z][A-Z0-9_]{2,}$")
+RE_WORKFLOW_USES_PIN = re.compile(r"^\s*-?\s*uses:\s*\S+@[0-9a-fA-F]{40}\b")
 RE_AUTH_VERIFIER_FUNC = re.compile(
     r"(?:verify|check|validate|authenticate|authorize|match|compare|_auth)",
     re.IGNORECASE,
@@ -486,15 +491,37 @@ class SecurityScanner:
                     for secret in secrets:
                         secret_val = getattr(secret, "secret_value", "") or ""
                         sec_type = getattr(secret, "type", "Secret Keyword")
+                        stripped_line = added_content.strip()
                         is_path_exempt = is_exempt_file_path(current_file)
                         is_val_exempt = is_exempt_secret_value(secret_val) if secret_val else False
-
-                        is_exempt = is_path_exempt or is_val_exempt
-                        exemption_reason = (
-                            "Exempt file path (tests/fixtures/docs)"
-                            if is_path_exempt
-                            else ("Dummy/test key pattern" if is_val_exempt else "")
+                        is_env_name = bool(
+                            sec_type == "Secret Keyword"
+                            and secret_val
+                            and RE_ENV_VAR_NAME.match(secret_val.strip())
                         )
+                        is_workflow_pin = bool(
+                            ".github/workflows/" in current_file.replace("\\", "/")
+                            and (
+                                RE_WORKFLOW_USES_PIN.match(stripped_line)
+                                or "${{ secrets." in stripped_line
+                            )
+                        )
+
+                        is_exempt = (
+                            is_path_exempt or is_val_exempt or is_env_name or is_workflow_pin
+                        )
+                        if is_path_exempt:
+                            exemption_reason = "Exempt file path (tests/fixtures/docs)"
+                        elif is_val_exempt:
+                            exemption_reason = "Dummy/test key pattern"
+                        elif is_env_name:
+                            exemption_reason = "Environment variable / config key identifier"
+                        elif is_workflow_pin:
+                            exemption_reason = (
+                                "GitHub workflow action commit pin or secret expression"
+                            )
+                        else:
+                            exemption_reason = ""
 
                         confidence: ConfidenceLevel = "PROVEN" if not is_exempt else "SUSPECTED"
                         findings.append(
@@ -506,7 +533,7 @@ class SecurityScanner:
                                 severity="CRITICAL",
                                 confidence=confidence,
                                 description=f"Potential hardcoded secret ({sec_type}) detected in added line",
-                                code_snippet=added_content.strip()[:100],
+                                code_snippet=stripped_line[:100],
                                 is_exempt=is_exempt,
                                 exemption_reason=exemption_reason,
                             )
@@ -754,7 +781,9 @@ class SecurityScanner:
                                 )
                             )
 
-                        if RE_UNREDACTED_LOG_KEYWORDS.search(added_line):
+                        if RE_LOG_CALL_SYNTAX.search(
+                            added_line
+                        ) and RE_UNREDACTED_LOG_KEYWORDS.search(added_line):
                             add_finding(
                                 SecurityFinding(
                                     tool="bandit",

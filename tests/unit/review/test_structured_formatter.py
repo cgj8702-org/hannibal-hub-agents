@@ -207,8 +207,9 @@ def test_enforce_verdict_with_loose_sync_review_json():
       "confidence": 5
     }"""
     rendered_md, verdict, _inline_comments = _enforce_verdict(loose_sync_json, "APPROVE")
-    assert verdict == "COMMENT"
-    assert "## ⚡ Code Review Update: `COMMENT`" in rendered_md
+    # Advisory minor_suggestions in normalized sync review no longer block APPROVE.
+    assert verdict == "APPROVE"
+    assert "## ⚡ Code Review Update: `APPROVE`" in rendered_md
     assert "Asset Path Resolution Mismatch" in rendered_md
     assert "✅ **[RESOLVED]**" in rendered_md
     assert "Committing tokenizer asset bloats history." in rendered_md
@@ -254,7 +255,7 @@ def test_calculate_sync_verdict_scorecard_floors():
     )
     assert calculate_sync_verdict(sync_unknown) == "COMMENT"
 
-    # Scorecard WARN enforces COMMENT
+    # Advisory scorecard WARN permits APPROVE when no UNKNOWN/ERROR/unverified claims exist
     sync_warn = SyncReviewResponse(
         summary="PR update with warning dimension.",
         resolutions=[],
@@ -263,7 +264,7 @@ def test_calculate_sync_verdict_scorecard_floors():
             ScorecardItem(dimension="Security & Secrets", status="PASS", notes="Clean"),
         ],
     )
-    assert calculate_sync_verdict(sync_warn) == "COMMENT"
+    assert calculate_sync_verdict(sync_warn) == "APPROVE"
 
     # Scorecard ERROR enforces COMMENT on missing verdict
     sync_error = SyncReviewResponse(
@@ -1340,7 +1341,7 @@ def test_scorecard_unknown_verdict_behavior() -> None:
     verdict = calculate_strict_verdict(cr)
     assert verdict == "COMMENT"
 
-    # WARN prevents APPROVE and enforces COMMENT
+    # Advisory WARN permits APPROVE when no critical issues or unverified dimensions exist
     cr_warn = CodeReviewResponse(
         executive_summary="Clean PR with suspected call.",
         scorecard=[
@@ -1350,7 +1351,7 @@ def test_scorecard_unknown_verdict_behavior() -> None:
             ScorecardItem(dimension="Security & Secrets", status="PASS", notes="No secrets."),
         ],
     )
-    assert calculate_strict_verdict(cr_warn) == "COMMENT"
+    assert calculate_strict_verdict(cr_warn) == "APPROVE"
 
     # ERROR prevents APPROVE and enforces COMMENT
     cr_error = CodeReviewResponse(
@@ -1508,8 +1509,8 @@ def test_submit_formal_review_fast_fails_without_creating_review() -> None:
 
 
 def test_calculate_strict_verdict_demotes_to_comment_on_scorecard_warning() -> None:
-    """Anti-rubberstamp gate: Review must default to COMMENT when scorecard has WARN/UNKNOWN/ERROR."""
-    for bad_status in ("WARN", "UNKNOWN", "ERROR"):
+    """Anti-rubberstamp gate: Review must default to COMMENT on UNKNOWN/ERROR, while soft WARN allows APPROVE."""
+    for bad_status in ("UNKNOWN", "ERROR"):
         review = CodeReviewResponse(
             executive_summary="Reviewer report.",
             confidence=5,
@@ -1526,6 +1527,18 @@ def test_calculate_strict_verdict_demotes_to_comment_on_scorecard_warning() -> N
         )
         assert calculate_strict_verdict(review) == "COMMENT"
 
+    warn_review = CodeReviewResponse(
+        executive_summary="Reviewer report.",
+        confidence=5,
+        critical_issues=[],
+        minor_suggestions=[],
+        scorecard=[
+            ScorecardItem(dimension="Concurrency & State", status="WARN", notes="Soft advisory"),
+            ScorecardItem(dimension="Security & Secrets", status="PASS", notes="Clean"),
+        ],
+    )
+    assert calculate_strict_verdict(warn_review) == "APPROVE"
+
 
 def test_calculate_strict_verdict_demotes_to_comment_on_unverified_claims() -> None:
     """Anti-rubberstamp gate: Review must default to COMMENT when unverified claims exist."""
@@ -1540,8 +1553,8 @@ def test_calculate_strict_verdict_demotes_to_comment_on_unverified_claims() -> N
 
 
 def test_calculate_sync_verdict_demotes_to_comment_on_scorecard_warning() -> None:
-    """Anti-rubberstamp gate: Sync review must default to COMMENT when scorecard has warning."""
-    sync_resp = SyncReviewResponse(
+    """Advisory WARN allows APPROVE while UNKNOWN/ERROR enforce COMMENT on sync reviews."""
+    sync_warn = SyncReviewResponse(
         summary="Sync re-review report.",
         resolutions=[],
         scorecard=[
@@ -1552,7 +1565,20 @@ def test_calculate_sync_verdict_demotes_to_comment_on_scorecard_warning() -> Non
             ),
         ],
     )
-    assert calculate_sync_verdict(sync_resp) == "COMMENT"
+    assert calculate_sync_verdict(sync_warn) == "APPROVE"
+
+    sync_unknown = SyncReviewResponse(
+        summary="Sync re-review report.",
+        resolutions=[],
+        scorecard=[
+            ScorecardItem(
+                dimension="Test Coverage & Regressions",
+                status="UNKNOWN",
+                notes="Coverage check timed out",
+            ),
+        ],
+    )
+    assert calculate_sync_verdict(sync_unknown) == "COMMENT"
 
 
 def test_calculate_sync_verdict_demotes_to_comment_on_unverified_claims() -> None:

@@ -376,19 +376,26 @@ class _TestTautologyVisitor(ast.NodeVisitor):
                 )
         elif isinstance(test_expr, ast.Compare):
             if len(test_expr.ops) == 1 and isinstance(test_expr.ops[0], (ast.Eq, ast.Is)):
-                left_str = ast.unparse(test_expr.left).strip()
-                right_str = ast.unparse(test_expr.comparators[0]).strip()
-                if left_str == right_str:
-                    self.findings.append(
-                        TautologyFinding(
-                            test_file=self.test_file,
-                            test_name=test_name,
-                            line_number=ass.lineno,
-                            finding_type="VACUOUS_ASSERTION",
-                            description=f"Tautological identity comparison: assert {left_str} == {right_str} compares an expression to itself.",
-                            severity="CRITICAL",
+                left_node = test_expr.left
+                right_node = test_expr.comparators[0]
+                has_call = any(
+                    isinstance(child, ast.Call)
+                    for child in (*ast.walk(left_node), *ast.walk(right_node))
+                )
+                if not has_call:
+                    left_str = ast.unparse(left_node).strip()
+                    right_str = ast.unparse(right_node).strip()
+                    if left_str == right_str:
+                        self.findings.append(
+                            TautologyFinding(
+                                test_file=self.test_file,
+                                test_name=test_name,
+                                line_number=ass.lineno,
+                                finding_type="VACUOUS_ASSERTION",
+                                description=f"Tautological identity comparison: assert {left_str} == {right_str} compares an expression to itself.",
+                                severity="CRITICAL",
+                            )
                         )
-                    )
 
     def _check_vacuous_assert_call(self, call: ast.Call, test_name: str) -> None:
         """Detect self.assertTrue(True), self.assertEqual(1, 1), etc."""

@@ -432,3 +432,32 @@ def test_analyze_test_impact_excludes_dev_tooling_files(tmp_path: Path) -> None:
 
     scorecard_item = evaluate_test_coverage_integrity(report)
     assert scorecard_item.status == "PASS"
+
+
+def test_find_candidate_test_files_includes_split_tests_alongside_direct_match(
+    tmp_path: Path,
+) -> None:
+    """Split test files (e.g. test_prompts.py + test_prompt_budget.py) are all discovered."""
+    from webhook_agent.analysis.test_impact import (
+        TestImpactAnalyzer,
+        evaluate_test_coverage_integrity,
+    )
+
+    src_dir = tmp_path / "src" / "webhook_agent" / "core"
+    src_dir.mkdir(parents=True)
+    src_file = src_dir / "prompts.py"
+    src_file.write_text("def check_budget():\n    return True\n", encoding="utf-8")
+
+    test_dir = tmp_path / "tests" / "unit" / "core"
+    test_dir.mkdir(parents=True)
+    (test_dir / "test_prompts.py").write_text("def test_other():\n    pass\n", encoding="utf-8")
+    (test_dir / "test_prompt_budget.py").write_text(
+        "def test_budget():\n    assert check_budget()\n", encoding="utf-8"
+    )
+
+    analyzer = TestImpactAnalyzer(repo_root=tmp_path)
+    candidates = analyzer._find_candidate_test_files("src/webhook_agent/core/prompts.py")
+    assert "tests/unit/core/test_prompts.py" in candidates
+    assert "tests/unit/core/test_prompt_budget.py" in candidates
+    report = analyzer.analyze(["src/webhook_agent/core/prompts.py"])
+    assert evaluate_test_coverage_integrity(report).status == "PASS"
