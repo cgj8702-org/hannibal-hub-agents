@@ -1296,3 +1296,34 @@ def test_verify_resolutions_accepts_test_removal_and_incremental_revert(tmp_path
     assert verdict == "APPROVE"
     assert '"status":"RESOLVED"' in rendered or "**[RESOLVED]**" in rendered
     mock_repo.compare.assert_called_once_with("sha_prior_round_1", "sha_head_round_2")
+
+
+def test_evidence_quote_in_diff_matches_multiline_parenthesized_calls() -> None:
+    """Single-line model quotes match multi-line wrapped calls and parenthesized conditions."""
+    from webhook_agent.review.grounding.citations import (
+        _compact_code_for_evidence,
+        _evidence_quote_in_diff,
+        _norm_diff_for_evidence,
+    )
+
+    diff = (
+        "+        model_marked_unresolved = any(\n"
+        '+            getattr(r, "status", None) == "UNRESOLVED" for r in resolutions_list\n'
+        "+        )\n"
+        "+        if (\n"
+        "+            model_marked_unresolved\n"
+        "+            and all_scorecard_pass\n"
+        "+        ):\n"
+    )
+    norm_diff = _norm_diff_for_evidence(diff)
+    compact_diff = _compact_code_for_evidence(norm_diff)
+    assert _evidence_quote_in_diff(
+        'model_marked_unresolved = any(getattr(r, "status", None) == "UNRESOLVED" for r in resolutions_list)',
+        norm_diff,
+        compact_diff,
+    )
+    assert _evidence_quote_in_diff(
+        "if (model_marked_unresolved and all_scorecard_pass):",
+        norm_diff,
+        compact_diff,
+    )
