@@ -54,7 +54,14 @@ def test_update_issue_rejects_human_authored_issue() -> None:
     mock_gh.get_repo.return_value = mock_repo
     ctx.state["gh_client"] = mock_gh
 
-    res = update_issue(ctx, number=615, body="Updated")
+    res = update_issue(
+        ctx,
+        number=615,
+        area="Other",
+        impact="Cosmetic / minor",
+        what_happened="Updated",
+        expected="Expected",
+    )
     assert "Only bot-authored issues may be updated" in res
     mock_issue.edit.assert_not_called()
 

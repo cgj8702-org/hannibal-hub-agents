@@ -822,14 +822,24 @@ async def test_before_tool_callback_create_issue_gating_blocks_when_disallowed()
         tool.name = tool_name
         args = (
             {"number": 1}
-            if tool_name != "create_issue"
-            else {
-                "title": "Bug report",
-                "area": "Other",
-                "impact": "Cosmetic / minor",
-                "what_happened": "Did X",
-                "expected": "Should do Y",
-            }
+            if tool_name == "close_issue"
+            else (
+                {
+                    "number": 1,
+                    "area": "Other",
+                    "impact": "Cosmetic / minor",
+                    "what_happened": "Did X",
+                    "expected": "Should do Y",
+                }
+                if tool_name == "update_issue"
+                else {
+                    "title": "Bug report",
+                    "area": "Other",
+                    "impact": "Cosmetic / minor",
+                    "what_happened": "Did X",
+                    "expected": "Should do Y",
+                }
+            )
         )
         ctx = MagicMock()
         ctx.state = {"agent_mode": Mode.FORMAL_AUDIT}
@@ -860,7 +870,16 @@ async def test_before_tool_callback_create_issue_allows_when_permitted() -> None
                     "expected": "Should do Y",
                 },
             ),
-            ("update_issue", {"number": 1, "body": "Updated"}),
+            (
+                "update_issue",
+                {
+                    "number": 1,
+                    "area": "Other",
+                    "impact": "Cosmetic / minor",
+                    "what_happened": "Did X",
+                    "expected": "Should do Y",
+                },
+            ),
             ("close_issue", {"number": 1}),
         ):
             tool = MagicMock()

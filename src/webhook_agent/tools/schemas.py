@@ -294,11 +294,18 @@ class CreateIssueInput(ToolInputBase):
 
 
 class UpdateIssueInput(ToolInputBase):
-    """Input schema for update_issue tool."""
+    """Input schema for update_issue tool matching .github/ISSUE_TEMPLATE/bug_report.yml."""
 
     number: int = Field(..., ge=1, description="Bot-authored issue number to update.")
     title: str | None = Field(default=None, description="Optional updated issue title.")
-    body: str | None = Field(default=None, description="Optional updated markdown issue body.")
+    area: BugReportArea = Field(description="Problem area from bug_report.yml.")
+    impact: BugReportImpact = Field(description="User/system impact from bug_report.yml.")
+    what_happened: str = Field(description="What the bot or service actually did.")
+    expected: str = Field(description="What should have happened instead.")
+    link: str = Field(default="", description="Optional permalink to the PR, review, or comment.")
+    steps_to_reproduce: str = Field(default="", description="Optional steps to reproduce.")
+    logs: str = Field(default="", description="Optional redacted relevant log lines.")
+    deployed_commit: str = Field(default="", description="Optional deployed commit SHA.")
 
 
 class CloseIssueInput(ToolInputBase):

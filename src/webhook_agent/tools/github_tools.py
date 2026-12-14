@@ -385,24 +385,61 @@ def create_issue(
 def update_issue(
     ctx: Context,
     number: int,
+    area: Literal[
+        "Review quality (wrong verdict, bad citation, hallucinated finding)",
+        "Deterministic analysis (AST, symbol graph, test impact, diff filter)",
+        "Webhook router / Pub/Sub",
+        "Worker, sweeps, or proactive evaluator",
+        "Model chain / rate limits",
+        "GitHub App auth / bot identity",
+        "Writeback policy / duplicate comments",
+        "Other",
+    ],
+    impact: Literal[
+        "Bot posted something wrong or misleading on a PR",
+        "Bot stayed silent when it should have acted",
+        "Bot looped, duplicated, or spammed comments",
+        "Event dropped, stuck, or dead-lettered",
+        "Cosmetic / minor",
+    ],
+    what_happened: str,
+    expected: str,
     title: str | None = None,
-    body: str | None = None,
+    link: str = "",
+    steps_to_reproduce: str = "",
+    logs: str = "",
+    deployed_commit: str = "",
 ) -> str:
-    """Update a bot-authored GitHub issue's title or body.
+    """Update a bot-authored GitHub bug report issue formatted to .github/ISSUE_TEMPLATE/bug_report.yml.
 
     Args:
         number: Issue number to update (must be authored by this bot).
+        area: Problem area matching bug_report.yml options.
+        impact: Impact severity matching bug_report.yml options.
+        what_happened: What the bot or service actually did.
+        expected: What should have happened instead.
         title: Optional replacement title.
-        body: Optional replacement markdown body.
+        link: Optional permalink to the PR, review, or comment.
+        steps_to_reproduce: Optional reproduction steps.
+        logs: Optional redacted log lines.
+        deployed_commit: Optional deployed commit SHA.
 
     Returns:
         Confirmation string or error message.
     """
     from webhook_agent.github.bot_identity import is_hannibal_bot_login
+    from webhook_agent.review.formatter import render_bug_report_markdown
 
-    if title is None and body is None:
-        return "Error updating issue: Provide at least one of title or body."
-
+    rendered_body = render_bug_report_markdown(
+        area=area,
+        impact=impact,
+        what_happened=what_happened,
+        expected=expected,
+        link=link,
+        steps_to_reproduce=steps_to_reproduce,
+        logs=logs,
+        deployed_commit=deployed_commit,
+    )
     gh = _get_gh_from_ctx(ctx)
     repo_name = _get_repo_full_name(ctx)
     try:
@@ -414,11 +451,9 @@ def update_issue(
                 f"Error updating issue #{number}: Only bot-authored issues may be updated "
                 f"(author is '{author_login or 'unknown'}')."
             )
-        edit_kwargs: dict[str, Any] = {}
+        edit_kwargs: dict[str, Any] = {"body": rendered_body}
         if title is not None:
             edit_kwargs["title"] = title
-        if body is not None:
-            edit_kwargs["body"] = body
         issue.edit(**edit_kwargs)
         return (
             f"Successfully updated issue #{issue.number} ({getattr(issue, 'html_url', 'updated')})."
