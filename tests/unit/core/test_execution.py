@@ -4234,3 +4234,39 @@ def test_processor_logs_failed_agent_action_at_error_level(caplog: Any) -> None:
         r.levelno == logging.ERROR and "Agent action [FAIL] (tool: close_issue)" in r.getMessage()
         for r in caplog.records
     )
+
+
+def test_execute_agent_event_allows_explicit_slash_review_past_completed_checkpoint() -> None:
+    """Explicit /review slash commands bypass a completed checkpoint for the same commit."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from webhook_agent.core.execution import execute_agent_event
+
+    agent = MagicMock()
+    agent._current_model_name = "gemini-3.5-flash"
+    agent._app_name = "webhook_agent"
+    agent._session_service = AsyncMock()
+    agent._session_service.get_session.return_value = MagicMock(state={})
+    agent._session_service.user_state = {}
+    agent._run_agent_turns.return_value = ([], None, False)
+
+    event_data = {
+        "canonical": "issue_comment.created",
+        "repository": {"full_name": "owner/repo"},
+        "sender": {"login": "cgj8702"},
+        "raw_payload": {
+            "issue": {"number": 322, "pull_request": {"url": "https://api.github.com/..."}},
+            "comment": {"body": "/review"},
+            "head_sha": "abc1234",
+        },
+        "head_sha": "abc1234",
+    }
+
+    with (
+        patch("webhook_agent.core.execution.review_checkpoint_manager") as mock_cp,
+        patch.object(agent, "_run_agent_turns", return_value=([], None, False)) as mock_turns,
+    ):
+        mock_cp.get_checkpoint.return_value = {"status": "completed"}
+        result = execute_agent_event(agent, event_data, gh_client=MagicMock(), trace_id="trace-1")
+        mock_cp.get_checkpoint.assert_called_once()
+        assert result is not None

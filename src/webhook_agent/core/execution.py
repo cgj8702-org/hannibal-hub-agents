@@ -895,7 +895,11 @@ def execute_agent_event(
     # Checkpoint gate: skip if commit has already been reviewed, or pause if rate-limited backoff active
     if policy.mode == Mode.FORMAL_AUDIT and pr_number and head_sha:
         checkpoint = review_checkpoint_manager.get_checkpoint(repo_full_name, pr_number, head_sha)
-        if checkpoint and checkpoint.get("status") == "completed":
+        if (
+            checkpoint
+            and checkpoint.get("status") == "completed"
+            and not policy.is_explicit_request
+        ):
             logger.info(
                 "🔒 Checkpoint: PR %s#%d at commit %s already reviewed (completed). Skipping.",
                 repo_full_name,
