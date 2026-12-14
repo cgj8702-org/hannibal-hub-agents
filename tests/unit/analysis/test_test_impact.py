@@ -413,3 +413,22 @@ def test_analyze_finds_singular_test_dir_camelcase_module_and_indirect_helpers(
     assert by_sym["control_lovense_toy"].status == TestCoverageStatus.COVERED
     assert by_sym["_run_delayed"].status == TestCoverageStatus.COVERED
     assert evaluate_test_coverage_integrity(report).status == "PASS"
+
+
+def test_analyze_test_impact_excludes_dev_tooling_files(tmp_path: Path) -> None:
+    """Files under top-level dev/ are excluded from test-coverage enforcement."""
+    from webhook_agent.analysis.test_impact import (
+        TestImpactAnalyzer,
+        evaluate_test_coverage_integrity,
+    )
+
+    dev_dir = tmp_path / "dev"
+    dev_dir.mkdir()
+    (dev_dir / "helper.py").write_text("def run_helper():\n    return 1\n", encoding="utf-8")
+
+    analyzer = TestImpactAnalyzer(repo_root=tmp_path)
+    report = analyzer.analyze(["dev/helper.py"])
+    assert report.modified_source_files == []
+
+    scorecard_item = evaluate_test_coverage_integrity(report)
+    assert scorecard_item.status == "PASS"

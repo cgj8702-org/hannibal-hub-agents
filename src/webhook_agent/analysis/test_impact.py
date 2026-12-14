@@ -331,7 +331,11 @@ class TestImpactAnalyzer:
         )
 
         modified_sources = [
-            f for f in changed_files if f.endswith(".py") and not self._is_test_file(f)
+            f
+            for f in changed_files
+            if f.endswith(".py")
+            and not self._is_test_file(f)
+            and not self._is_excluded_tooling_file(_strip_side_prefix(f))
         ]
         modified_tests = [f for f in changed_files if f.endswith(".py") and self._is_test_file(f)]
         exec_lines_by_file = (
@@ -418,6 +422,11 @@ class TestImpactAnalyzer:
             coverages=coverages,
             tautology_report=tautology_report,
         )
+
+    def _is_excluded_tooling_file(self, file_path: str) -> bool:
+        """Return True for non-production developer tooling paths (e.g. dev/)."""
+        p = Path(file_path.lstrip("./"))
+        return bool(p.parts) and p.parts[0] == "dev"
 
     def _is_test_file(self, file_path: str) -> bool:
         """Check whether a file path belongs to the test suite."""
