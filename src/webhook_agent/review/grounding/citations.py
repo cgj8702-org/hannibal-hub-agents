@@ -258,7 +258,9 @@ def _compact_code_for_evidence(norm_text: str) -> str:
     """Normalize Ruff multi-line formatting differences (trailing commas, parenthesized with)."""
     compact = _TRAILING_COMMA_DELIM_RE.sub(r"\1", norm_text)
     compact = _unwrap_parenthesized_with(compact)
-    return re.sub(r"\s+", " ", compact).strip()
+    compact = re.sub(r"\s+", " ", compact).strip()
+    compact = re.sub(r"([(\[{])\s+", r"\1", compact)
+    return re.sub(r"\s+([)\]}])", r"\1", compact)
 
 
 def _evidence_quote_in_diff(quote: str, norm_diff: str, compact_diff: str | None = None) -> bool:
