@@ -1141,3 +1141,32 @@ def render_sync_review_markdown(
     rendered_body = defang_images("\n".join(markdown_parts))
     metadata_comment = serialize_review_metadata(meta)
     return f"{rendered_body}\n\n{metadata_comment}\n"
+
+
+def render_bug_report_markdown(
+    *,
+    area: str,
+    impact: str,
+    what_happened: str,
+    expected: str,
+    link: str = "",
+    steps_to_reproduce: str = "",
+    logs: str = "",
+    deployed_commit: str = "",
+) -> str:
+    """Render structured bug report fields into GitHub Issue Form markdown matching bug_report.yml."""
+    sections = [
+        f"### 🧭 Area\n\n{area.strip()}",
+        f"### 💥 Impact\n\n{impact.strip()}",
+        f"### What happened\n\n{what_happened.strip()}",
+        f"### What you expected instead\n\n{expected.strip()}",
+    ]
+    if link and link.strip():
+        sections.append(f"### 🔗 Link to the PR, review, or comment\n\n{link.strip()}")
+    if steps_to_reproduce and steps_to_reproduce.strip():
+        sections.append(f"### Steps to reproduce\n\n{steps_to_reproduce.strip()}")
+    if logs and logs.strip():
+        sections.append(f"### 📜 Relevant logs\n\n```shell\n{logs.strip()}\n```")
+    if deployed_commit and deployed_commit.strip():
+        sections.append(f"### Deployed commit (if known)\n\n`{deployed_commit.strip()}`")
+    return defang_images("\n\n".join(sections)) + "\n"

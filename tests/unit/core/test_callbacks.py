@@ -811,38 +811,65 @@ def test_build_thinking_config_model_families(monkeypatch: pytest.MonkeyPatch) -
 
 @pytest.mark.anyio
 async def test_before_tool_callback_create_issue_gating_blocks_when_disallowed() -> None:
-    """before_tool_callback blocks create_issue when may_create_issue is False."""
+    """before_tool_callback blocks issue mutation tools outside issue/discussion modes."""
     from unittest.mock import MagicMock
 
     from webhook_agent.core.callbacks import before_tool_callback
+    from webhook_agent.core.policy import Mode
 
-    tool = MagicMock()
-    tool.name = "create_issue"
-    args = {"title": "Bug report", "body": "Details"}
-    ctx = MagicMock()
-    ctx.state = {"may_create_issue": False}
+    for tool_name in ("create_issue", "update_issue", "close_issue"):
+        tool = MagicMock()
+        tool.name = tool_name
+        args = (
+            {"number": 1}
+            if tool_name != "create_issue"
+            else {
+                "title": "Bug report",
+                "area": "Other",
+                "impact": "Cosmetic / minor",
+                "what_happened": "Did X",
+                "expected": "Should do Y",
+            }
+        )
+        ctx = MagicMock()
+        ctx.state = {"agent_mode": Mode.FORMAL_AUDIT}
 
-    res = await before_tool_callback(tool, args, ctx)
-    assert res is not None
-    assert "error" in res
-    assert "may_create_issue=False" in res["error"]
+        res = await before_tool_callback(tool, args, ctx)
+        assert res is not None
+        assert "error" in res
+        assert "not permitted in mode" in res["error"]
 
 
 @pytest.mark.anyio
 async def test_before_tool_callback_create_issue_allows_when_permitted() -> None:
-    """before_tool_callback allows create_issue when may_create_issue is True."""
+    """before_tool_callback allows issue mutation tools in ISSUE_TRIAGE and GENERAL_PAIR_PROGRAMMING."""
     from unittest.mock import MagicMock
 
     from webhook_agent.core.callbacks import before_tool_callback
+    from webhook_agent.core.policy import Mode
 
-    tool = MagicMock()
-    tool.name = "create_issue"
-    args = {"title": "Bug report", "body": "Details"}
-    ctx = MagicMock()
-    ctx.state = {"may_create_issue": True}
+    for mode in (Mode.ISSUE_TRIAGE, Mode.GENERAL_PAIR_PROGRAMMING):
+        for tool_name, args in (
+            (
+                "create_issue",
+                {
+                    "title": "Bug report",
+                    "area": "Other",
+                    "impact": "Cosmetic / minor",
+                    "what_happened": "Did X",
+                    "expected": "Should do Y",
+                },
+            ),
+            ("update_issue", {"number": 1, "body": "Updated"}),
+            ("close_issue", {"number": 1}),
+        ):
+            tool = MagicMock()
+            tool.name = tool_name
+            ctx = MagicMock()
+            ctx.state = {"agent_mode": mode}
 
-    res = await before_tool_callback(tool, args, ctx)
-    assert res is None
+            res = await before_tool_callback(tool, dict(args), ctx)
+            assert res is None
 
 
 @pytest.mark.anyio

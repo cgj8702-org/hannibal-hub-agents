@@ -193,11 +193,12 @@ def test_tool_input_schemas_registry():
     assert "get_issue" in TOOL_INPUT_SCHEMAS
     assert "review" in TOOL_INPUT_SCHEMAS
     assert "create_issue" in TOOL_INPUT_SCHEMAS
+    assert "update_issue" in TOOL_INPUT_SCHEMAS
+    assert "close_issue" in TOOL_INPUT_SCHEMAS
     assert "search_files" in TOOL_INPUT_SCHEMAS
     assert "run_pytest" in TOOL_INPUT_SCHEMAS
     assert "get_commit_diff" not in TOOL_INPUT_SCHEMAS
     assert "add_label" not in TOOL_INPUT_SCHEMAS
-    assert "update_issue" not in TOOL_INPUT_SCHEMAS
     assert "merge_pr" not in TOOL_INPUT_SCHEMAS
     assert "get_current_time" not in TOOL_INPUT_SCHEMAS
     assert "google_search_grounding_tool" not in TOOL_INPUT_SCHEMAS

@@ -1334,8 +1334,6 @@ class TestResolveEventPolicy:
         }
         policy = resolve_event_policy(event_data)
         assert policy.mode == Mode.FORMAL_AUDIT
-        assert policy.may_submit_review is True
-        assert policy.may_post_comment is True
         assert policy.prefetch_diff is True
         assert policy.thinking_budget == 4096
         assert policy.session_key == "owner/repo#42"
@@ -1349,7 +1347,6 @@ class TestResolveEventPolicy:
         }
         policy = resolve_event_policy(event_data)
         assert policy.mode == Mode.FORMAL_AUDIT
-        assert policy.may_submit_review is True
 
     def test_pull_request_review_comment_is_thread_collab(self) -> None:
         event_data = {
@@ -1363,8 +1360,6 @@ class TestResolveEventPolicy:
         }
         policy = resolve_event_policy(event_data)
         assert policy.mode == Mode.THREAD_COLLAB
-        assert policy.may_post_comment is True
-        assert policy.may_resolve_threads is True
 
     def test_issue_opened_is_issue_triage(self) -> None:
         event_data = {
@@ -1375,8 +1370,6 @@ class TestResolveEventPolicy:
         }
         policy = resolve_event_policy(event_data)
         assert policy.mode == Mode.ISSUE_TRIAGE
-        assert policy.may_post_comment is True
-        assert policy.may_create_issue is True
 
     def test_issue_comment_is_general_pair_programming(self) -> None:
         event_data = {
@@ -1390,9 +1383,6 @@ class TestResolveEventPolicy:
         }
         policy = resolve_event_policy(event_data)
         assert policy.mode == Mode.GENERAL_PAIR_PROGRAMMING
-        assert policy.may_post_comment is True
-        assert policy.may_create_issue is True
-        assert policy.may_submit_review is False
 
     def test_issue_comment_with_quote_reply_stays_general_pair_programming(self) -> None:
         """Quoted text in blockquotes (> or │) must not trigger review slash commands or audit mode."""
@@ -1411,7 +1401,6 @@ class TestResolveEventPolicy:
         }
         policy = resolve_event_policy(event_data)
         assert policy.mode == Mode.GENERAL_PAIR_PROGRAMMING
-        assert policy.may_create_issue is True
 
     def test_issue_comment_with_natural_language_review_stays_pair_programming(self) -> None:
         """Natural language review phrases must not trigger formal audit (slash commands only)."""
@@ -1440,7 +1429,6 @@ class TestResolveEventPolicy:
         }
         policy = resolve_event_policy(event_data)
         assert policy.mode == Mode.GENERAL_PAIR_PROGRAMMING
-        assert policy.may_create_issue is True
 
     def test_issue_comment_with_slash_command_on_pr_is_formal_audit(self) -> None:
         """Review slash commands on PRs must enter FORMAL_AUDIT."""
@@ -1455,7 +1443,6 @@ class TestResolveEventPolicy:
         }
         policy = resolve_event_policy(event_data)
         assert policy.mode == Mode.FORMAL_AUDIT
-        assert policy.may_submit_review is True
 
     def test_issue_comment_mentioning_coderabbit_is_ignored(self) -> None:
         for body in ("@coderabbitai review", "Hey @coderabbitai[bot] help", "@dependabot update"):
@@ -1481,8 +1468,6 @@ class TestResolveEventPolicy:
         }
         policy = resolve_event_policy(event_data)
         assert policy.mode == Mode.IGNORE
-        assert policy.may_submit_review is False
-        assert policy.may_post_comment is False
 
     def test_partner_bot_pull_request_opened_is_formal_audit(self) -> None:
         for bot_login in ("cline-cloud[bot]",):
@@ -1494,7 +1479,6 @@ class TestResolveEventPolicy:
             }
             policy = resolve_event_policy(event_data)
             assert policy.mode == Mode.FORMAL_AUDIT
-            assert policy.may_submit_review is True
             assert policy.session_key == "owner/repo#42"
 
     def test_partner_bot_comment_with_review_intent_is_formal_audit(self) -> None:
@@ -1509,7 +1493,6 @@ class TestResolveEventPolicy:
         }
         policy = resolve_event_policy(event_data)
         assert policy.mode == Mode.FORMAL_AUDIT
-        assert policy.may_submit_review is True
 
     def test_partner_bot_comment_without_review_intent_is_ignore(self) -> None:
         event_data = {
