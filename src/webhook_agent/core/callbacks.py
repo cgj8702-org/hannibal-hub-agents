@@ -465,7 +465,12 @@ async def after_model_callback(
 
     # Track cache utilization from either token metrics or active CacheMetadata
     cache_meta = getattr(llm_response, "cache_metadata", None)
-    active_cache_name = getattr(cache_meta, "cache_name", None) if cache_meta else None
+    raw_cache_name = getattr(cache_meta, "cache_name", None) if cache_meta else None
+    active_cache_name = (
+        raw_cache_name.strip()
+        if isinstance(raw_cache_name, str) and raw_cache_name.strip()
+        else None
+    )
 
     raw_resp_model = getattr(llm_response, "model_version", None)
     resp_model = (
@@ -485,18 +490,32 @@ async def after_model_callback(
         or callback_context.state.get("user:repo_full_name")
         or ""
     )
-    item_id = (
+    raw_item_id = (
         callback_context.state.get("pr_number")
         or callback_context.state.get("user:pr_number")
         or callback_context.state.get("issue_number")
         or callback_context.state.get("user:issue_number")
-        or ""
     )
+    item_id = str(raw_item_id) if raw_item_id not in (None, "") else ""
     tier = (
         callback_context.state.get("active_tier")
         or callback_context.state.get("user:active_tier")
         or ""
     )
+    token_fields: dict[str, Any] = {
+        "event_type": "llm_token_usage",
+        "model": target_model,
+        "total_tokens": total_tokens,
+        "prompt_tokens": prompt_tokens,
+        "candidates_tokens": candidates_tokens,
+        "thoughts_tokens": thoughts_tokens,
+        "cached_tokens": cached_tokens,
+        "repo": repo,
+        "item_id": item_id,
+        "tier": tier,
+    }
+    if active_cache_name:
+        token_fields["cache_name"] = active_cache_name
     logger.info(
         "📊 [LLM Token Usage] model=%s, total=%d, prompt=%d, response=%d, thoughts=%d, cached=%d",
         target_model,
@@ -505,20 +524,7 @@ async def after_model_callback(
         candidates_tokens,
         thoughts_tokens,
         cached_tokens,
-        extra={
-            "json_fields": {
-                "event_type": "llm_token_usage",
-                "model": target_model,
-                "total_tokens": total_tokens,
-                "prompt_tokens": prompt_tokens,
-                "candidates_tokens": candidates_tokens,
-                "thoughts_tokens": thoughts_tokens,
-                "cached_tokens": cached_tokens,
-                "repo": repo,
-                "item_id": item_id,
-                "tier": tier,
-            }
-        },
+        extra={"json_fields": token_fields},
     )
 
     # Debug logging for model response and thoughts
@@ -562,47 +568,8 @@ async def after_model_callback(
         callback_context.state["thoughts_tokens"] = thoughts_tokens
     if cached_tokens > 0:
         callback_context.state["cached_content_tokens"] = cached_tokens
-        logger.debug(
-            "💎 [Gemini Context Cache HIT] %d cached tokens reused for model %s",
-            cached_tokens,
-            target_model,
-            extra={
-                "json_fields": {
-                    "event_type": "cache_hit",
-                    "model": target_model,
-                    "cached_tokens": cached_tokens,
-                    "repo": repo,
-                    "item_id": item_id,
-                    "tier": tier,
-                }
-            },
-        )
     elif active_cache_name:
         callback_context.state["active_cache_name"] = active_cache_name
-        logger.debug(
-            "💎 [Gemini Context Cache Reused] Active cache %s attached for model %s",
-            active_cache_name,
-            target_model,
-            extra={
-                "json_fields": {
-                    "event_type": "cache_reused",
-                    "model": target_model,
-                    "cache_name": active_cache_name,
-                    "repo": repo,
-                    "item_id": item_id,
-                    "tier": tier,
-                }
-            },
-        )
-
-    logger.debug(
-        "after_model_callback: recorded total_tokens=%d prompt_tokens=%d candidates_tokens=%d cached_tokens=%d cache_name=%s",
-        total_tokens,
-        prompt_tokens,
-        candidates_tokens,
-        cached_tokens,
-        active_cache_name,
-    )
 
     if total_tokens > 0:
         record_model = (

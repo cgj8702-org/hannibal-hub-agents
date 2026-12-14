@@ -7,17 +7,110 @@ the raw body before anything else touches it.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import hashlib
 import hmac
 import json
 import logging
 import os
+import sys
+from collections.abc import Iterator
 from typing import Any
 
 import functions_framework
 from google.cloud import pubsub_v1
 
-logger = logging.getLogger(__name__)
+_ROUTER_LOG_CONTEXT: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "_router_log_context", default=None
+)
+
+
+class _RouterContextFilter(logging.Filter):
+    """Attach active router ContextVar fields to LogRecord.json_fields."""
+
+    def __init__(self, context_var: contextvars.ContextVar[dict[str, Any] | None]) -> None:
+        super().__init__()
+        self._context_var = context_var
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        ctx = self._context_var.get() or {}
+        existing = getattr(record, "json_fields", None)
+        if ctx or isinstance(existing, dict):
+            merged = dict(ctx)
+            if isinstance(existing, dict):
+                merged.update(existing)
+            record.json_fields = merged
+        return True
+
+
+class _CloudRunJsonFormatter(logging.Formatter):
+    """Format router log records as single-line Cloud Run structured JSON."""
+
+    def __init__(
+        self, context_var: contextvars.ContextVar[dict[str, Any] | None] | None = None
+    ) -> None:
+        super().__init__()
+        self._context_var = context_var
+
+    def format(self, record: logging.LogRecord) -> str:
+        msg = record.getMessage()
+        if record.exc_info:
+            exc_text = self.formatException(record.exc_info)
+            msg = f"{msg}\n{exc_text}" if msg else exc_text
+
+        payload: dict[str, Any] = {
+            "severity": record.levelname,
+            "message": msg,
+            "logger": record.name,
+        }
+        ctx = (self._context_var.get() or {}) if self._context_var is not None else {}
+        if ctx:
+            payload.update(ctx)
+        extra_fields = getattr(record, "json_fields", None)
+        if isinstance(extra_fields, dict):
+            payload.update(extra_fields)
+
+        trace = payload.pop("trace", None)
+        if trace:
+            payload["logging.googleapis.com/trace"] = trace
+        label_keys = ("delivery_id", "repo", "item_id", "event")
+        labels = {k: str(payload[k]) for k in label_keys if payload.get(k) not in (None, "")}
+        if labels:
+            payload["logging.googleapis.com/labels"] = labels
+
+        return json.dumps(payload, default=str)
+
+
+def _init_router_logger() -> logging.Logger:
+    log = logging.getLogger(__name__)
+    log.filters = [f for f in log.filters if type(f).__name__ != "_RouterContextFilter"]
+    log.addFilter(_RouterContextFilter(_ROUTER_LOG_CONTEXT))
+    log.handlers = [
+        h
+        for h in log.handlers
+        if type(getattr(h, "formatter", None)).__name__ != "_CloudRunJsonFormatter"
+    ]
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(_CloudRunJsonFormatter(_ROUTER_LOG_CONTEXT))
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+    return log
+
+
+logger = _init_router_logger()
+
+
+@contextlib.contextmanager
+def _router_log_context(**fields: Any) -> Iterator[None]:
+    clean = {k: v for k, v in fields.items() if v not in (None, "")}
+    merged = {**(_ROUTER_LOG_CONTEXT.get() or {}), **clean}
+    token = _ROUTER_LOG_CONTEXT.set(merged)
+    try:
+        yield
+    finally:
+        _ROUTER_LOG_CONTEXT.reset(token)
+
 
 # Stay safely below Pub/Sub's 10 MB hard message limit.
 MAX_PUBSUB_PAYLOAD_BYTES = int(9.5 * 1024 * 1024)
@@ -246,21 +339,53 @@ def github_webhook_router(request: Any) -> tuple[str | dict[str, Any], int]:
 
     # 4. Publish (guard against Pub/Sub's 10 MB hard limit).
     normalized = normalize_payload(event_type, body, delivery_id)
-    envelope_bytes = json.dumps(normalized).encode("utf-8")
-    if len(envelope_bytes) > MAX_PUBSUB_PAYLOAD_BYTES:
-        logger.warning(
-            "Dropping oversized webhook payload (%d bytes > %d bytes) (delivery=%s event=%s)",
-            len(envelope_bytes),
-            MAX_PUBSUB_PAYLOAD_BYTES,
-            delivery_id,
-            event_type,
-        )
-        return "Event acknowledged and dropped: payload exceeds Pub/Sub size limit", 202
+    repository = normalized.get("repository")
+    repo_name = repository.get("full_name", "") if isinstance(repository, dict) else ""
+    pr_or_issue = normalized.get("raw_payload") or {}
+    item_num = (
+        (pr_or_issue.get("pull_request") or {}).get("number")
+        or (pr_or_issue.get("issue") or {}).get("number")
+        if isinstance(pr_or_issue, dict)
+        else None
+    )
+    action = str(normalized.get("action") or "")
+    canonical_event = f"{event_type}.{action}" if action else event_type
+    trace_header = request.headers.get("X-Cloud-Trace-Context") or ""
+    project_id = os.environ.get("GOOGLE_CLOUD_PROJECT") or os.environ.get("PUBSUB_PROJECT") or ""
+    trace_resource = ""
+    if trace_header and project_id:
+        trace_id = trace_header.split("/", 1)[0].strip()
+        if trace_id:
+            trace_resource = f"projects/{project_id}/traces/{trace_id}"
 
-    try:
-        _publish(normalized, delivery_id, event_type, payload_bytes=envelope_bytes)
-    except Exception:
-        logger.exception("Publish failed (delivery=%s event=%s)", delivery_id, event_type)
-        return "Internal Server Error", 500
+    with _router_log_context(
+        delivery_id=delivery_id,
+        event=canonical_event,
+        repo=repo_name,
+        item_id=str(item_num) if item_num is not None else "",
+        trace=trace_resource,
+    ):
+        envelope_bytes = json.dumps(normalized).encode("utf-8")
+        if len(envelope_bytes) > MAX_PUBSUB_PAYLOAD_BYTES:
+            logger.warning(
+                "Dropping oversized webhook payload (%d bytes > %d bytes) (delivery=%s event=%s)",
+                len(envelope_bytes),
+                MAX_PUBSUB_PAYLOAD_BYTES,
+                delivery_id,
+                event_type,
+                extra={
+                    "json_fields": {
+                        "payload_bytes": len(envelope_bytes),
+                        "max_bytes": MAX_PUBSUB_PAYLOAD_BYTES,
+                    }
+                },
+            )
+            return "Event acknowledged and dropped: payload exceeds Pub/Sub size limit", 202
+
+        try:
+            _publish(normalized, delivery_id, event_type, payload_bytes=envelope_bytes)
+        except Exception:
+            logger.exception("Publish failed (delivery=%s event=%s)", delivery_id, event_type)
+            return "Internal Server Error", 500
 
     return "Event normalized and queued successfully", 202

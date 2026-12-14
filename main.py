@@ -9,7 +9,7 @@ from types import FrameType
 
 # Import constants for default values
 from webhook_agent.constants import DEFAULT_LOG_MODEL_THOUGHTS
-from webhook_agent.telemetry import UniversalJsonFormatter
+from webhook_agent.telemetry import LogContextFilter, UniversalJsonFormatter
 
 # Configure logging for the entry point
 log_level_name = os.environ.get("LOG_LEVEL", "INFO").upper()
@@ -26,6 +26,7 @@ if os.environ.get("LOG_MODEL_THOUGHTS", DEFAULT_LOG_MODEL_THOUGHTS).lower() in (
 log_level = getattr(logging, log_level_name, logging.INFO)
 
 _json_handler = logging.StreamHandler()
+_json_handler.addFilter(LogContextFilter())
 _json_handler.setFormatter(UniversalJsonFormatter())
 
 logging.basicConfig(

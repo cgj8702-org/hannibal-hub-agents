@@ -734,7 +734,7 @@ def run_diff_coverage(
             generate_coverage_report,
         )
 
-        GitPathTool.set_cwd(str(root))
+        GitPathTool._cwd = str(root)
         GitPathTool._root = str(root)
 
         with tempfile.NamedTemporaryFile(

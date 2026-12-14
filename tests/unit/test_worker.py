@@ -449,6 +449,14 @@ class TestShouldProcessEvent:
         assert output.startswith("A" * 100)
         assert "[truncated 400 chars]" in output
 
+        pytest_msg = (
+            "HEADER_FAIL test_foo.py -> FAILED\n" + ("X" * 500) + "\n1 failed, 9 passed in 1.2s"
+        )
+        ht_output = truncate_log_payload(pytest_msg, 120, head_tail=True)
+        assert ht_output.startswith("HEADER_FAIL test_foo.py")
+        assert ht_output.endswith("1 failed, 9 passed in 1.2s")
+        assert "... [truncated " in ht_output
+
     def test_logger_hierarchy_named_loggers(self):
         """All webhook agent modules use unified 'webhook_agent.*' logger namespace."""
         from webhook_agent import (

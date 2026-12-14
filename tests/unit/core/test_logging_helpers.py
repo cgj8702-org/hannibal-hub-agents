@@ -147,3 +147,60 @@ def test_json_event_and_json_log_helpers() -> None:
     assert p2["event"] == "auth_failed"
     assert p2["reason"] == "jwt_invalid"
     assert p2["retry_count"] == 3
+
+
+def test_universal_json_formatter_injects_context_and_preserves_cloud_exceptions() -> None:
+    """ContextVar fields flow into JSON and CloudLoggingHandler exceptions retain tracebacks."""
+    import sys
+
+    from webhook_agent.telemetry.logging import LogContextFilter, use_log_context
+
+    std_fmt = UniversalJsonFormatter()
+    cloud_fmt = UniversalJsonFormatter(is_cloud_logging_handler=True)
+    ctx_filter = LogContextFilter()
+
+    try:
+        raise RuntimeError("boom in cloud handler")
+    except RuntimeError:
+        exc_info = sys.exc_info()
+
+    with use_log_context(
+        repo="cgj8702-org/hannibal-hub-agents",
+        item_id=636,
+        delivery_id="deliv-abc",
+        trace_id="trace-999",
+    ):
+        record = logging.LogRecord(
+            name="webhook_agent.core.execution",
+            level=logging.ERROR,
+            pathname="src/webhook_agent/core/execution.py",
+            lineno=42,
+            msg="Tool failed",
+            args=(),
+            exc_info=exc_info,
+        )
+        caller_extra = {"tool": "run_pytest"}
+        record.json_fields = caller_extra
+
+        # Stdout formatter includes normalized context + explicit fields without mutating record.json_fields
+        std_parsed = json.loads(std_fmt.format(record))
+        assert std_parsed["repo"] == "cgj8702-org/hannibal-hub-agents"
+        assert std_parsed["item_id"] == "636"
+        assert std_parsed["delivery_id"] == "deliv-abc"
+        assert std_parsed["trace_id"] == "trace-999"
+        assert std_parsed["tool"] == "run_pytest"
+        assert caller_extra == {"tool": "run_pytest"}
+
+        # LogContextFilter attaches enriched dict + indexed labels without mutating caller_extra
+        assert ctx_filter.filter(record) is True
+        assert record.json_fields["delivery_id"] == "deliv-abc"
+        assert record.json_fields["item_id"] == "636"
+        assert record.labels["repo"] == "cgj8702-org/hannibal-hub-agents"
+        assert record.labels["delivery_id"] == "deliv-abc"
+        assert caller_extra == {"tool": "run_pytest"}
+
+        # Cloud handler returns plain message + traceback (no duplicate JSON wrapper)
+        cloud_msg = cloud_fmt.format(record)
+        assert not cloud_msg.startswith("{")
+        assert "Tool failed" in cloud_msg
+        assert "RuntimeError: boom in cloud handler" in cloud_msg

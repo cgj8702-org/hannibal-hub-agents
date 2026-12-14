@@ -461,3 +461,41 @@ def test_find_candidate_test_files_includes_split_tests_alongside_direct_match(
     assert "tests/unit/core/test_prompt_budget.py" in candidates
     report = analyzer.analyze(["src/webhook_agent/core/prompts.py"])
     assert evaluate_test_coverage_integrity(report).status == "PASS"
+
+
+def test_run_diff_coverage_succeeds_outside_git_repository(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run_diff_coverage must not invoke git_root discovery when given an un-gitted zipball dir."""
+    from diff_cover.diff_cover_tool import GitPathTool
+
+    def _boom(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("fatal: not a git repository")
+
+    monkeypatch.setattr(GitPathTool, "set_cwd", classmethod(_boom))
+
+    src_dir = tmp_path / "src"
+    src_dir.mkdir(parents=True)
+    (src_dir / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+
+    cov_xml = tmp_path / "coverage.xml"
+    cov_xml.write_text(
+        '<?xml version="1.0" ?>\n'
+        '<coverage version="7.0"><packages><package name="src"><classes>'
+        '<class name="calc.py" filename="src/calc.py" line-rate="1.0"><lines>'
+        '<line number="1" hits="1"/><line number="2" hits="1"/>'
+        "</lines></class></classes></package></packages></coverage>\n",
+        encoding="utf-8",
+    )
+    patch_text = (
+        "diff --git a/src/calc.py b/src/calc.py\n"
+        "--- a/src/calc.py\n"
+        "+++ b/src/calc.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        " def add(a, b):\n"
+        "-    return a\n"
+        "+    return a + b\n"
+    )
+    pct, num_lines = run_diff_coverage(patch_text, coverage_file=cov_xml, repo_root=tmp_path)
+    assert pct == 100.0
+    assert num_lines == 1

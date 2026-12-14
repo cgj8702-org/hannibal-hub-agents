@@ -463,64 +463,84 @@ class WebhookProcessor:
         Logs the canonical event, filters duplication and bot events,
         and delegates execution to WebhookAgent.
         """
+        from webhook_agent.telemetry.logging import (
+            pop_log_context,
+            push_log_context,
+            update_log_context,
+        )
+
         payload = dict(payload)
-        if isinstance(payload.get("raw_payload"), dict):
-            payload["raw_payload"] = dict(payload["raw_payload"])
+        raw_payload_dict = (
+            dict(payload["raw_payload"]) if isinstance(payload.get("raw_payload"), dict) else {}
+        )
+        if raw_payload_dict:
+            payload["raw_payload"] = raw_payload_dict
         event_key = self.route_event(payload)
-        if event_key == "unknown":
-            logger.debug(
-                "Unknown event (event_name=%s, delivery_id=%s)",
-                payload.get("event_name"),
-                payload.get("delivery_id"),
-            )
-        if not self.should_process_event(payload):
-            return
 
-        # Set canonical event name before building log context so telemetry and routing stay accurate.
-        payload["canonical"] = event_key
-
-        ctx = _extract_log_context(payload)
-        logger.debug(
-            "Processing event: %s [repo=%s, delivery_id=%s]",
-            event_key,
-            ctx["repo"],
-            ctx["delivery_id"],
+        early_repo_obj = payload.get("repository") or raw_payload_dict.get("repository")
+        early_repo = early_repo_obj.get("full_name", "") if isinstance(early_repo_obj, dict) else ""
+        early_item = _extract_item_id(raw_payload_dict)
+        early_delivery = str(payload.get("delivery_id") or "")
+        log_token = push_log_context(
+            repo=early_repo or None,
+            item_id=str(early_item) if early_item is not None else None,
+            event=event_key if event_key != "unknown" else str(payload.get("event_name") or ""),
+            delivery_id=early_delivery or None,
         )
-
-        delivery_id = payload.get("delivery_id", "unknown")
-        if delivery_id != "unknown":
-            self._processed_deliveries[delivery_id] = None
-            # Bound the dict size to avoid unbounded memory growth (FIFO eviction).
-            if len(self._processed_deliveries) > self._MAX_PROCESSED_DELIVERIES:
-                oldest_delivery_id = next(iter(self._processed_deliveries))
-                del self._processed_deliveries[oldest_delivery_id]
-
-        logger.info(
-            "🚀 Webhook processing started [repo=%s, event=%s, tier=%s, model=%s, item_id=%s, delivery_id=%s]",
-            ctx["repo"],
-            event_key,
-            ctx["tier"],
-            ctx.get("model", "unknown"),
-            ctx["item_id"],
-            ctx["delivery_id"],
-            extra={
-                "json_fields": {
-                    "repo": ctx["repo"],
-                    "event": event_key,
-                    "tier": ctx["tier"],
-                    "model": ctx.get("model", "unknown"),
-                    "item_id": ctx["item_id"],
-                    "delivery_id": ctx["delivery_id"],
-                }
-            },
-        )
-
         try:
-            self._dispatch_event(payload, event_key, delivery_id, ci_verified=ci_verified, ctx=ctx)
-        except Exception:
+            if event_key == "unknown":
+                logger.debug(
+                    "Unknown event (event_name=%s, delivery_id=%s)",
+                    payload.get("event_name"),
+                    payload.get("delivery_id"),
+                )
+            if not self.should_process_event(payload):
+                return
+
+            # Set canonical event name before building log context so telemetry and routing stay accurate.
+            payload["canonical"] = event_key
+
+            ctx = _extract_log_context(payload)
+            update_log_context(**ctx)
+
+            delivery_id = payload.get("delivery_id", "unknown")
             if delivery_id != "unknown":
-                self._processed_deliveries.pop(delivery_id, None)
-            raise
+                self._processed_deliveries[delivery_id] = None
+                # Bound the dict size to avoid unbounded memory growth (FIFO eviction).
+                if len(self._processed_deliveries) > self._MAX_PROCESSED_DELIVERIES:
+                    oldest_delivery_id = next(iter(self._processed_deliveries))
+                    del self._processed_deliveries[oldest_delivery_id]
+
+            logger.info(
+                "🚀 Webhook processing started [repo=%s, event=%s, tier=%s, model=%s, item_id=%s, delivery_id=%s]",
+                ctx["repo"],
+                event_key,
+                ctx["tier"],
+                ctx.get("model", "unknown"),
+                ctx["item_id"],
+                ctx["delivery_id"],
+                extra={
+                    "json_fields": {
+                        "repo": ctx["repo"],
+                        "event": event_key,
+                        "tier": ctx["tier"],
+                        "model": ctx.get("model", "unknown"),
+                        "item_id": ctx["item_id"],
+                        "delivery_id": ctx["delivery_id"],
+                    }
+                },
+            )
+
+            try:
+                self._dispatch_event(
+                    payload, event_key, delivery_id, ci_verified=ci_verified, ctx=ctx
+                )
+            except Exception:
+                if delivery_id != "unknown":
+                    self._processed_deliveries.pop(delivery_id, None)
+                raise
+        finally:
+            pop_log_context(log_token)
 
     def _handle_tier_1_programmatic(
         self,
@@ -720,12 +740,15 @@ class WebhookProcessor:
                 _remove_eyes_reaction(gh, repo_name, payload, reaction=eyes_reaction)
             raise
 
+        from webhook_agent.telemetry.logging import update_log_context
+
         executed_model = payload.get("executed_model")
         if isinstance(executed_model, str) and executed_model.strip():
             ctx["model"] = executed_model.strip()
         executed_tier = payload.get("executed_tier")
         if isinstance(executed_tier, str) and executed_tier.strip():
             ctx["tier"] = executed_tier.strip()
+        update_log_context(model=ctx.get("model", "unknown"), tier=ctx["tier"])
 
         has_meaningful_writeback = _has_meaningful_writeback(results)
         if not dry_run and eyes_reaction is not None and not has_meaningful_writeback:
@@ -744,6 +767,9 @@ class WebhookProcessor:
         )
         if has_failure and delivery_id != "unknown":
             self._processed_deliveries.pop(delivery_id, None)
+        _quiet_ok_tools = frozenset(
+            {"read_file", "search_files", "list_dir", "get_issue", "run_pytest"}
+        )
         if results:
             tool_summary: dict[str, int] = {}
             for r in results:
@@ -757,29 +783,31 @@ class WebhookProcessor:
                 if raw_act_result is None:
                     raw_act_result = msg
 
-                json_fields = {
-                    "status": status_symbol,
-                    "tool": tool_name,
-                    "action_result": raw_act_result,
-                    "repo": ctx["repo"],
-                    "item_id": ctx["item_id"],
-                    "event": ctx["event"],
-                    "tier": ctx["tier"],
-                    "model": ctx.get("model", "unknown"),
-                    "delivery_id": ctx["delivery_id"],
-                }
-                # Individual OK tool results at DEBUG to reduce log volume;
-                # failed tool actions emit at ERROR so they surface in Cloud Logging.
-                log_fn = logger.debug if r.success else logger.error
-                log_fn(
-                    "Agent action [%s]%s: %s [repo=%s, item_id=%s]",
-                    status_symbol,
-                    tool_label,
-                    truncate_log_payload(msg, 300),
-                    ctx["repo"],
-                    ctx["item_id"],
-                    extra={"json_fields": json_fields},
-                )
+                # Read/discovery/pytest OK calls are already logged in real time when executed
+                # and tallied in the final summary, so only log failures or mutating/review actions.
+                if not (r.success and tool_name in _quiet_ok_tools):
+                    json_fields = {
+                        "status": status_symbol,
+                        "tool": tool_name,
+                        "action_result": raw_act_result,
+                        "repo": ctx["repo"],
+                        "item_id": ctx["item_id"],
+                        "event": ctx["event"],
+                        "tier": ctx["tier"],
+                        "model": ctx.get("model", "unknown"),
+                        "delivery_id": ctx["delivery_id"],
+                    }
+                    # Failed tool actions emit at ERROR so they surface in Cloud Logging.
+                    log_fn = logger.debug if r.success else logger.error
+                    log_fn(
+                        "Agent action [%s]%s: %s [repo=%s, item_id=%s]",
+                        status_symbol,
+                        tool_label,
+                        truncate_log_payload(msg, 450, head_tail=True),
+                        ctx["repo"],
+                        ctx["item_id"],
+                        extra={"json_fields": json_fields},
+                    )
                 tool_key = f"{tool_name}:{status_symbol}"
                 tool_summary[tool_key] = tool_summary.get(tool_key, 0) + 1
 

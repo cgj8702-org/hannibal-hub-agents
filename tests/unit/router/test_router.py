@@ -372,3 +372,55 @@ class TestCrossSystemParity:
         router_set = module.PERIMETER_FILTER_EVENTS
         assert router_set.issubset(SUPPRESSED_EVENT_NAMES)
         assert router_set != SUPPRESSED_EVENT_NAMES  # strict subset
+
+
+def test_router_logs_structured_json_with_trace_and_delivery_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Router formats logs as Cloud Run single-line JSON with trace and webhook correlation keys."""
+    import json as _json
+    import logging
+
+    module = _load_router(monkeypatch)
+    monkeypatch.setenv("PUBSUB_PROJECT", "cgj8702-webhook-agent")
+    _stub_publisher(module, monkeypatch)
+    monkeypatch.setattr(module, "MAX_PUBSUB_PAYLOAD_BYTES", 512)
+
+    formatted_outputs: list[str] = []
+    formatter = module._CloudRunJsonFormatter(module._ROUTER_LOG_CONTEXT)
+
+    class _CapturingHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            formatted_outputs.append(formatter.format(record))
+
+    cap_handler = _CapturingHandler()
+    module.logger.addHandler(cap_handler)
+    try:
+        payload = _pr_payload()
+        payload["padding"] = "x" * 1024
+        resp_body, status = _post(
+            module,
+            payload,
+            "pull_request",
+            **{
+                "X-GitHub-Delivery": "deliv-router-42",
+                "X-Cloud-Trace-Context": "105445aa7843bc8bf206b12000100000/1;o=1",
+            },
+        )
+    finally:
+        module.logger.removeHandler(cap_handler)
+
+    assert status == 202
+    assert "exceeds Pub/Sub size limit" in resp_body
+    assert len(formatted_outputs) == 1
+    parsed = _json.loads(formatted_outputs[0])
+    assert parsed["severity"] == "WARNING"
+    assert parsed["delivery_id"] == "deliv-router-42"
+    assert parsed["repo"] == "cgj8702-org/hannibal-hub-agents"
+    assert parsed["item_id"] == "1"
+    assert parsed["event"] == "pull_request.opened"
+    assert (
+        parsed["logging.googleapis.com/trace"]
+        == "projects/cgj8702-webhook-agent/traces/105445aa7843bc8bf206b12000100000"
+    )
+    assert parsed["logging.googleapis.com/labels"]["delivery_id"] == "deliv-router-42"

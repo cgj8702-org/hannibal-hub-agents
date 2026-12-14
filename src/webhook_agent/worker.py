@@ -241,12 +241,14 @@ def setup_cloud_logging() -> None:
         client = google.cloud.logging.Client(project=project_id)
         client.setup_logging(log_level=log_level)
 
-        # Attach UniversalJsonFormatter to handlers to ensure structured JSON output
-        from webhook_agent.telemetry.logging import UniversalJsonFormatter
+        # Attach LogContextFilter and UniversalJsonFormatter to handlers to ensure structured JSON searchability
+        from webhook_agent.telemetry.logging import LogContextFilter, UniversalJsonFormatter
 
+        context_filter = LogContextFilter()
         for handler in logging.getLogger().handlers:
             handler_name = type(handler).__name__
             is_cloud = "CloudLogging" in handler_name
+            handler.addFilter(context_filter)
             handler.setFormatter(UniversalJsonFormatter(is_cloud_logging_handler=is_cloud))
 
         # Drop ADK Runner's per-attempt 'Root node failed' traceback
@@ -339,7 +341,32 @@ def main() -> int:
                     for checkpoint in resumables:
                         try:
                             resume_payload = build_resume_payload(checkpoint)
-                            processor.process_event(resume_payload)
+                            from webhook_agent.telemetry.logging import use_log_context
+
+                            cp_repo = (
+                                (resume_payload.get("repository") or {}).get("full_name", "")
+                                if isinstance(resume_payload, dict)
+                                else ""
+                            )
+                            cp_raw = (
+                                (resume_payload.get("raw_payload") or {})
+                                if isinstance(resume_payload, dict)
+                                else {}
+                            )
+                            cp_item = (
+                                (cp_raw.get("pull_request") or {}).get("number")
+                                if isinstance(cp_raw, dict)
+                                else None
+                            )
+                            with use_log_context(
+                                repo=cp_repo,
+                                item_id=str(cp_item) if cp_item is not None else "",
+                                delivery_id=str(resume_payload.get("delivery_id") or "")
+                                if isinstance(resume_payload, dict)
+                                else "",
+                                event="pull_request.resume",
+                            ):
+                                processor.process_event(resume_payload)
                         except Exception as cp_err:
                             cp_id = (
                                 checkpoint.get("doc_id") or checkpoint.get("pr_number")
@@ -384,50 +411,66 @@ def main() -> int:
 
         message = response.received_messages[0].message
         ack_id = response.received_messages[0].ack_id
-
-        logger.debug("📥 Received message: %s", str(message.message_id)[-4:])
+        msg_short_id = str(message.message_id)[-4:]
         touch_worker_heartbeat()
+
+        from webhook_agent.telemetry.logging import use_log_context
 
         try:
             payload = json.loads(message.data.decode())
-            # Delegate all routing, filtering, and execution to the processor
-            # Extend Pub/Sub ack deadline periodically during long-running processing
-            max_attempts = len(_RETRY_DELAYS) + 1
-            aborted_for_shutdown = False
-            with _lease_extender(subscriber, subscription_path, ack_id):
-                for attempt in range(max_attempts):
-                    try:
-                        processor.process_event(payload)
-                        break
-                    except Exception as exc:
-                        if attempt + 1 < max_attempts and _is_transient(exc):
-                            base_delay = _RETRY_DELAYS[attempt]
-                            jittered_delay = base_delay * random.uniform(0.8, 1.2)
-                            logger.warning(
-                                "⚠️ Transient failure on attempt %d/%d for message %s: %s. Retrying in %.2fs...",
-                                attempt + 1,
-                                max_attempts,
-                                str(message.message_id)[-4:],
-                                exc,
-                                jittered_delay,
-                            )
-                            if jittered_delay > 0 and shutdown_event.wait(jittered_delay):
-                                aborted_for_shutdown = True
-                                break
-                            continue
-                        raise
+            msg_repo_obj = (payload.get("repository") or {}) if isinstance(payload, dict) else {}
+            msg_repo = msg_repo_obj.get("full_name", "") if isinstance(msg_repo_obj, dict) else ""
+            msg_delivery_id = (
+                str(payload.get("delivery_id") or "") if isinstance(payload, dict) else ""
+            )
+            msg_event = str(payload.get("event_name") or "") if isinstance(payload, dict) else ""
+            with use_log_context(
+                pubsub_message_id=msg_short_id,
+                delivery_id=msg_delivery_id,
+                repo=msg_repo,
+                event=msg_event,
+            ):
+                logger.debug("📥 Received message: %s", msg_short_id)
+                # Delegate all routing, filtering, and execution to the processor
+                # Extend Pub/Sub ack deadline periodically during long-running processing
+                max_attempts = len(_RETRY_DELAYS) + 1
+                aborted_for_shutdown = False
+                with _lease_extender(subscriber, subscription_path, ack_id):
+                    for attempt in range(max_attempts):
+                        try:
+                            processor.process_event(payload)
+                            break
+                        except Exception as exc:
+                            if attempt + 1 < max_attempts and _is_transient(exc):
+                                base_delay = _RETRY_DELAYS[attempt]
+                                jittered_delay = base_delay * random.uniform(0.8, 1.2)
+                                logger.warning(
+                                    "⚠️ Transient failure on attempt %d/%d for message %s: %s. Retrying in %.2fs...",
+                                    attempt + 1,
+                                    max_attempts,
+                                    msg_short_id,
+                                    exc,
+                                    jittered_delay,
+                                )
+                                if jittered_delay > 0 and shutdown_event.wait(jittered_delay):
+                                    aborted_for_shutdown = True
+                                    break
+                                continue
+                            raise
 
-            if aborted_for_shutdown:
-                _nack_messages(
-                    subscriber,
-                    subscription_path,
-                    [ack_id],
-                    "shutdown during retry backoff",
+                if aborted_for_shutdown:
+                    _nack_messages(
+                        subscriber,
+                        subscription_path,
+                        [ack_id],
+                        "shutdown during retry backoff",
+                    )
+                    break
+
+                subscriber.acknowledge(
+                    request={"subscription": subscription_path, "ack_ids": [ack_id]}
                 )
-                break
-
-            subscriber.acknowledge(request={"subscription": subscription_path, "ack_ids": [ack_id]})
-            logger.debug("✅ Acked message: %s", str(message.message_id)[-4:])
+                logger.debug("✅ Acked message: %s", msg_short_id)
         except Exception as exc:
             if _is_transient(exc):
                 logger.warning(
@@ -465,10 +508,11 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    from webhook_agent.telemetry.logging import UniversalJsonFormatter
+    from webhook_agent.telemetry.logging import LogContextFilter, UniversalJsonFormatter
 
     log_level_name = os.environ.get("LOG_LEVEL", "INFO").upper()
     handler = logging.StreamHandler()
+    handler.addFilter(LogContextFilter())
     handler.setFormatter(UniversalJsonFormatter())
     logging.basicConfig(
         level=getattr(logging, log_level_name, logging.INFO),
