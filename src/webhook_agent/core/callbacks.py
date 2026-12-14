@@ -164,11 +164,27 @@ def _extract_agent_model_name(callback_context: CallbackContext) -> str | None:
     return None
 
 
+def _normalize_tool_descriptions(llm_request: LlmRequest) -> int:
+    """Strip source indentation from tool declarations in place. Returns chars saved."""
+    saved = 0
+    for tool in getattr(getattr(llm_request, "config", None), "tools", None) or []:
+        for decl in getattr(tool, "function_declarations", None) or []:
+            text = getattr(decl, "description", None)
+            if not isinstance(text, str) or not text:
+                continue
+            cleaned = inspect.cleandoc(text)
+            if cleaned != text:
+                saved += len(text) - len(cleaned)
+                decl.description = cleaned
+    return saved
+
+
 async def before_model_callback(
     callback_context: CallbackContext, llm_request: LlmRequest
 ) -> LlmResponse | None:
     """Execute pre-flight token metering, dynamic model TPM chunking, and rate limit waiting."""
     _check_pr_closed_short_circuit(callback_context.state)
+    _normalize_tool_descriptions(llm_request)
     active_tier = (
         callback_context.state.get("active_tier")
         or callback_context.state.get("user:active_tier")

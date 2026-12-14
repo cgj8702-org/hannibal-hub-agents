@@ -1385,3 +1385,18 @@ async def test_before_tool_callback_blocks_partial_top_of_file_read_missing_hunk
         )
         is None
     )
+
+
+def test_normalize_tool_descriptions_strips_indentation() -> None:
+    """_normalize_tool_descriptions cleans indented docstrings in place and returns saved chars."""
+    from types import SimpleNamespace
+
+    from webhook_agent.core.callbacks import _normalize_tool_descriptions
+
+    decl = SimpleNamespace(description="Summary line.\n\n    Args:\n        x: value.\n")
+    req = SimpleNamespace(
+        config=SimpleNamespace(tools=[SimpleNamespace(function_declarations=[decl])])
+    )
+    saved = _normalize_tool_descriptions(req)  # type: ignore[arg-type]
+    assert saved > 0
+    assert decl.description == "Summary line.\n\nArgs:\n    x: value."
