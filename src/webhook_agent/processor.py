@@ -768,9 +768,10 @@ class WebhookProcessor:
                     "model": ctx.get("model", "unknown"),
                     "delivery_id": ctx["delivery_id"],
                 }
-                # Individual tool results at DEBUG to reduce log volume;
-                # a single aggregated summary is emitted at INFO below.
-                logger.debug(
+                # Individual OK tool results at DEBUG to reduce log volume;
+                # failed tool actions emit at ERROR so they surface in Cloud Logging.
+                log_fn = logger.debug if r.success else logger.error
+                log_fn(
                     "Agent action [%s]%s: %s [repo=%s, item_id=%s]",
                     status_symbol,
                     tool_label,

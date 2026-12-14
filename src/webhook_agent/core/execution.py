@@ -204,13 +204,11 @@ async def _execute_adk_runner(
                         if isinstance(resp_data, dict):
                             if "error" in resp_data or (
                                 isinstance(resp_data.get("result"), str)
-                                and resp_data["result"].startswith(
-                                    ("Error:", "Error submitting review:")
-                                )
+                                and resp_data["result"].startswith(("Error:", "Error "))
                             ):
                                 is_success = False
                         elif isinstance(resp_data, str) and resp_data.startswith(
-                            ("Error:", "Error submitting review:")
+                            ("Error:", "Error ")
                         ):
                             is_success = False
 
