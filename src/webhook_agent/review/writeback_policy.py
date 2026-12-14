@@ -125,6 +125,41 @@ def evaluate_writeback_policy(
         logger.info("%s (trace: %s)", detail, trace_id[-4:] if len(trace_id) >= 4 else trace_id)
         return [ActionResult(tool="plan", success=False, detail=detail)]
 
+    # Short-circuit execution if PR is closed or merged
+    raw = event_data.get("raw_payload") or {}
+    pr_data = raw.get("pull_request") or (raw.get("issue") or {}).get("pull_request") or {}
+    if isinstance(raw.get("issue"), dict) and not pr_data:
+        pr_data = raw.get("issue") or {}
+    repo_name = event_data.get("repo_name") or (raw.get("repository") or {}).get("full_name") or ""
+    pr_number = pr_data.get("number") if isinstance(pr_data, dict) else None
+    try:
+        from webhook_agent.core.cancellation import pr_closed_registry
+    except ImportError:
+        pr_closed_registry = None  # type: ignore[assignment]
+    is_registry_closed = bool(
+        repo_name
+        and pr_number
+        and pr_closed_registry
+        and pr_closed_registry.is_closed(repo_name, int(pr_number))
+    )
+    raw_state = pr_data.get("state") if isinstance(pr_data, dict) else ""
+    pr_state = raw_state.lower() if isinstance(raw_state, str) else ""
+    merged_at_val = pr_data.get("merged_at") if isinstance(pr_data, dict) else None
+    is_merged = (
+        pr_data.get("merged") is True
+        or (isinstance(merged_at_val, str) and bool(merged_at_val.strip()))
+        if isinstance(pr_data, dict)
+        else False
+    )
+    if pr_state == "closed" or is_merged or is_registry_closed:
+        return [
+            ActionResult(
+                tool="skip_closed_pr",
+                success=True,
+                detail=f"PR is closed/merged (state={pr_state}, merged={is_merged}, registry={is_registry_closed}); agent execution skipped.",
+            )
+        ]
+
     # Check mutation policy
     effective_allow_mutations = os.environ.get(
         "ALLOW_AUTOMATED_MUTATIONS", ALLOW_AUTOMATED_MUTATIONS
