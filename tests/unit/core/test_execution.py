@@ -4185,3 +4185,52 @@ def test_resumed_checkpoint_closes_out_on_terminal_non_rate_limit_outcomes() -> 
         )
 
     mock_mark_failed_2.assert_called_once()
+
+
+def test_processor_logs_failed_agent_action_at_error_level(caplog: Any) -> None:
+    """Failed ActionResult entries must emit at ERROR level in WebhookProcessor."""
+    import logging
+    from unittest.mock import MagicMock
+
+    from webhook_agent.processor import WebhookProcessor
+    from webhook_agent.webhook_types import ActionResult
+
+    proc = WebhookProcessor.__new__(WebhookProcessor)
+    proc._gh = MagicMock()
+    proc._managed_gh = proc._gh
+    proc._gh_token_expires_at = float("inf")
+    proc._force_github_token_refresh = False
+    proc.dry_run = False
+    proc._processed_deliveries = {}
+    proc._webhook_agent = MagicMock()
+    proc._webhook_agent.plan_and_execute.return_value = [
+        ActionResult(
+            tool="close_issue",
+            success=False,
+            detail="Error closing issue #622: Only bot-authored issues may be closed",
+        )
+    ]
+
+    with caplog.at_level(logging.ERROR, logger="webhook_agent.processor"):
+        proc._execute_tier_2_llm(
+            {
+                "canonical": "issues.opened",
+                "repository": {"full_name": "cgj8702-org/hannibal-hub-agents"},
+                "raw_payload": {"issue": {"number": 622}},
+            },
+            "issues.opened",
+            "deliv-err-1",
+            ctx={
+                "repo": "cgj8702-org/hannibal-hub-agents",
+                "item_id": "622",
+                "event": "issues.opened",
+                "tier": "paid",
+                "model": "gemini-3.5-flash",
+                "delivery_id": "deliv-err-1",
+            },
+        )
+
+    assert any(
+        r.levelno == logging.ERROR and "Agent action [FAIL] (tool: close_issue)" in r.getMessage()
+        for r in caplog.records
+    )
