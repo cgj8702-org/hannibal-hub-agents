@@ -1088,6 +1088,19 @@ def review(
             parsed_data["resolutions"] = [r.model_dump() for r in resolutions_list]
             body = json.dumps(parsed_data)
 
+        if is_sync and not skip_gate:
+            has_unresolved = any(r.status == "UNRESOLVED" for r in resolutions_list)
+            all_scorecard_pass = bool(review_obj.scorecard) and all(
+                getattr(s, "status", None) in ("PASS", "N/A") for s in review_obj.scorecard
+            )
+            if has_unresolved and all_scorecard_pass and not critical_list and not minor_list:
+                invalid_findings.append(
+                    "Contradictory sync review: you marked a prior item UNRESOLVED while reporting "
+                    "all scorecard dimensions PASS/N/A and 0 critical/minor findings. Either mark "
+                    "the item RESOLVED if fixed in the diff, or record the remaining defect in "
+                    "critical_issues or minor_suggestions."
+                )
+
         if effective_event == "REQUEST_CHANGES" and is_sync:
             has_unresolved = any(r.status == "UNRESOLVED" for r in resolutions_list)
             if not critical_list and not has_unresolved:
