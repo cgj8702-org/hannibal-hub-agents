@@ -75,7 +75,6 @@ def __getattr__(name: str) -> Any:
     if name in {
         "check_window",
         "parse_patches_from_unified_diff",
-        "update_issue",
         "verify_line_reference",
         "walk_right_side",
     }:

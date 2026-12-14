@@ -673,7 +673,10 @@ def _is_lockfile_only_pr(changed_paths: list[str] | None) -> bool:
         return False
     from pathlib import PurePosixPath
 
-    return all(PurePosixPath(p).name in _LOCKFILE_ONLY_FILENAMES for p in changed_paths if p)
+    non_empty = [p for p in changed_paths if p]
+    return bool(non_empty) and all(
+        PurePosixPath(p).name in _LOCKFILE_ONLY_FILENAMES for p in non_empty
+    )
 
 
 def _enforce_verdict(
