@@ -63,6 +63,7 @@ from webhook_agent.review.writeback_policy import (
     evaluate_writeback_policy,
 )
 from webhook_agent.tools.github_tools import (
+    close_issue,
     create_issue,
     get_issue,
     list_dir,
@@ -70,6 +71,7 @@ from webhook_agent.tools.github_tools import (
     review,
     submit_initial_review,
     submit_sync_review,
+    update_issue,
 )
 from webhook_agent.tools.search_tools import run_pytest, search_files
 from webhook_agent.webhook_types import ActionResult
@@ -213,6 +215,8 @@ class WebhookAgent:
                 list_dir,
                 get_issue,
                 create_issue,
+                update_issue,
+                close_issue,
             ],
         )
 

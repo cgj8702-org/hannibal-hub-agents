@@ -924,16 +924,14 @@ async def before_tool_callback(
             "error": f"Tool '{tool.name}' is not permitted in mode '{mode}'. "
             f"Only permitted in mode '{Mode.THREAD_COLLAB}'."
         }
-    if tool.name == "create_issue":
-        may_create_issue = bool(
-            tool_context.state.get("may_create_issue")
-            or tool_context.state.get("user:may_create_issue")
-        )
-        if not may_create_issue:
-            return {
-                "error": f"Tool '{tool.name}' is not permitted for this event policy (may_create_issue=False). "
-                "Issues may only be created during authorized issue triage or discussion workflows."
-            }
+    if tool.name in {"create_issue", "update_issue", "close_issue"} and mode not in {
+        Mode.ISSUE_TRIAGE,
+        Mode.GENERAL_PAIR_PROGRAMMING,
+    }:
+        return {
+            "error": f"Tool '{tool.name}' is not permitted in mode '{mode}'. "
+            f"Only permitted in issue triage or general discussion modes."
+        }
 
     # Mandatory Investigation Gate: enforce changed-source and cross-file inspection on code audits
     if tool.name in review_tools and (

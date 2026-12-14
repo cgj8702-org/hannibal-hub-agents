@@ -351,6 +351,30 @@ def _apply_citation_grounding(
     return issues, has_hard
 
 
+def _demote_lockfile_unverified_claims(
+    review_obj: CodeReviewResponse | SyncReviewResponse,
+    changed_paths: list[str] | None,
+) -> None:
+    """Move generic unverified_claims into context_gaps on clean lockfile-only PRs."""
+    if (
+        _is_lockfile_only_pr(changed_paths)
+        and not review_obj.critical_issues
+        and not review_obj.minor_suggestions
+        and getattr(review_obj, "unverified_claims", None)
+        and all(
+            getattr(s, "status", None) in ("PASS", "N/A")
+            for s in (getattr(review_obj, "scorecard", None) or [])
+        )
+    ):
+        existing_gaps = list(getattr(review_obj, "context_gaps", None) or [])
+        for claim in review_obj.unverified_claims:
+            if claim not in existing_gaps:
+                existing_gaps.append(claim)
+        if hasattr(review_obj, "context_gaps"):
+            review_obj.context_gaps = existing_gaps
+        review_obj.unverified_claims = []
+
+
 def _finalize_enforced_review(
     review_obj: CodeReviewResponse | SyncReviewResponse,
     *,
@@ -458,8 +482,10 @@ def _finalize_enforced_review(
                     SyncResolutionItem.model_validate(r) for r in grounded_res
                 ]
 
+        _demote_lockfile_unverified_claims(review_obj, changed_paths)
         enforced_verdict = calculate_sync_verdict(review_obj, emit_log=False)
     else:
+        _demote_lockfile_unverified_claims(review_obj, changed_paths)
         enforced_verdict = calculate_strict_verdict(review_obj, emit_log=False)
 
     if diff_for_grounding:
@@ -558,6 +584,10 @@ def _finalize_enforced_review(
 
         repair_review_object_citations(review_obj, pr=pr)
 
+    # Clean lockfile-only / dependency-bump PRs with all PASS/N/A scorecard dimensions
+    # and zero findings should not be downgraded by generic unverified_claims.
+    _demote_lockfile_unverified_claims(review_obj, changed_paths)
+
     # Re-evaluate mechanical verdict post-grounding and dominance enforcement
     # so any invariants demoted to unverified_claims strictly clamp the verdict.
     post_grounding_verdict = (
@@ -621,6 +651,32 @@ def _finalize_enforced_review(
         rendered_body = render_code_review_markdown(review_obj, enforced_verdict)
 
     return rendered_body, enforced_verdict, inline_comments
+
+
+_LOCKFILE_ONLY_FILENAMES = frozenset(
+    {
+        "uv.lock",
+        "pyproject.toml",
+        "package-lock.json",
+        "poetry.lock",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "Cargo.lock",
+        "go.sum",
+    }
+)
+
+
+def _is_lockfile_only_pr(changed_paths: list[str] | None) -> bool:
+    """Return True when every changed path is a dependency manifest or lockfile."""
+    if not changed_paths:
+        return False
+    from pathlib import PurePosixPath
+
+    non_empty = [p for p in changed_paths if p]
+    return bool(non_empty) and all(
+        PurePosixPath(p).name in _LOCKFILE_ONLY_FILENAMES for p in non_empty
+    )
 
 
 def _enforce_verdict(

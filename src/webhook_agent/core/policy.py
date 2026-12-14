@@ -151,11 +151,6 @@ class EventPolicy:
     """
 
     mode: Mode
-    # Writeback permissions
-    may_submit_review: bool = False
-    may_post_comment: bool = False
-    may_resolve_threads: bool = False
-    may_create_issue: bool = False
     # Runtime configuration
     prefetch_diff: bool = False
     thinking_budget: int = 1024
@@ -235,8 +230,6 @@ def resolve_event_policy(
         auditor_budget = get_auditor_thinking_budget()
         return EventPolicy(
             mode=Mode.FORMAL_AUDIT,
-            may_submit_review=True,
-            may_post_comment=True,
             prefetch_diff=True,
             thinking_budget=auditor_budget,
             session_key=session_key,
@@ -250,8 +243,6 @@ def resolve_event_policy(
         auditor_budget = get_auditor_thinking_budget()
         return EventPolicy(
             mode=Mode.FORMAL_AUDIT,
-            may_submit_review=True,
-            may_post_comment=True,
             prefetch_diff=True,
             thinking_budget=auditor_budget,
             session_key=session_key,
@@ -276,8 +267,6 @@ def resolve_event_policy(
         session_key = _derive_session_key(event_data, raw, canonical)
         return EventPolicy(
             mode=Mode.THREAD_COLLAB,
-            may_post_comment=True,
-            may_resolve_threads=True,
             prefetch_diff=True,
             thinking_budget=512,
             session_key=session_key,
@@ -289,8 +278,6 @@ def resolve_event_policy(
         session_key = _derive_session_key(event_data, raw, canonical)
         return EventPolicy(
             mode=Mode.ISSUE_TRIAGE,
-            may_post_comment=True,
-            may_create_issue=True,
             thinking_budget=1024,
             session_key=session_key,
             reason=f"issue event: {canonical}",
@@ -301,8 +288,6 @@ def resolve_event_policy(
         session_key = _derive_session_key(event_data, raw, canonical)
         return EventPolicy(
             mode=Mode.GENERAL_PAIR_PROGRAMMING,
-            may_post_comment=True,
-            may_create_issue=True,
             thinking_budget=512,
             session_key=session_key,
             reason=f"general discussion: {canonical}",

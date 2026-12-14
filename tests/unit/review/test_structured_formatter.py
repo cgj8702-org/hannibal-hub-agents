@@ -1638,3 +1638,41 @@ def test_render_code_review_markdown_cleans_bare_invariant_citations(valid_code_
         "doc/guide.md:10: verified against diff hunk.",
         "README.md:24: Logic & Boundaries check verified in PR diff.",
     ]
+
+
+def test_enforce_verdict_preserves_approve_for_clean_lockfile_only_pr() -> None:
+    """Clean lockfile-only PRs move unverified_claims into context_gaps instead of downgrading to COMMENT."""
+    from webhook_agent.review.review_enforcer import _enforce_verdict, _is_lockfile_only_pr
+    from webhook_agent.review.schemas import CodeReviewResponse, ScorecardItem
+
+    assert _is_lockfile_only_pr(["uv.lock"]) is True
+    assert _is_lockfile_only_pr(["pyproject.toml", "uv.lock"]) is True
+    assert _is_lockfile_only_pr(["uv.lock", "src/app.py"]) is False
+
+    review_obj = CodeReviewResponse(
+        file_audit_notes=["uv.lock: verified sha256 hashes"],
+        executive_summary="Bump opentelemetry-api in uv.lock.",
+        scorecard=[
+            ScorecardItem(dimension="Logic & Boundaries", status="PASS", notes="Lockfile only."),
+            ScorecardItem(dimension="Concurrency & State", status="PASS", notes="No code changes."),
+            ScorecardItem(dimension="Security & Secrets", status="PASS", notes="Hashes verified."),
+            ScorecardItem(dimension="Contract Integrity", status="PASS", notes="Bounds satisfied."),
+            ScorecardItem(
+                dimension="Test Coverage & Regressions", status="PASS", notes="Tests pass."
+            ),
+        ],
+        critical_issues=[],
+        minor_suggestions=[],
+        unverified_claims=["Python 3.13+ runtime stability."],
+        context_gaps=[],
+        verdict="APPROVE",
+    )
+
+    body, enforced_verdict, _ = _enforce_verdict(
+        review_obj=review_obj,
+        state={"deterministic_changed_files": ["uv.lock"]},
+    )
+    assert enforced_verdict == "APPROVE"
+    assert review_obj.unverified_claims == []
+    assert "Python 3.13+ runtime stability." in review_obj.context_gaps
+    assert "## 🛡️ Code Review: `APPROVE`" in body

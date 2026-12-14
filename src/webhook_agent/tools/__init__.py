@@ -11,12 +11,15 @@ from typing import Any
 
 __all__ = [
     "TOOL_INPUT_SCHEMAS",
+    "CloseIssueInput",
     "CreateIssueInput",
     "GetIssueInput",
     "ListDirInput",
     "ReadFileInput",
     "ReviewInput",
+    "UpdateIssueInput",
     "check_window",
+    "close_issue",
     "create_issue",
     "get_issue",
     "list_dir",
@@ -28,6 +31,7 @@ __all__ = [
     "search_files",
     "submit_initial_review",
     "submit_sync_review",
+    "update_issue",
     "verify_line_reference",
     "verify_python_ast",
     "walk_right_side",
@@ -37,6 +41,8 @@ __all__ = [
 def __getattr__(name: str) -> Any:
     if name in {
         "CreateIssueInput",
+        "UpdateIssueInput",
+        "CloseIssueInput",
         "TOOL_INPUT_SCHEMAS",
         "GetIssueInput",
         "ListDirInput",
@@ -47,6 +53,7 @@ def __getattr__(name: str) -> Any:
         return getattr(mod, name)
 
     if name in {
+        "close_issue",
         "create_issue",
         "get_issue",
         "list_dir",
@@ -56,6 +63,7 @@ def __getattr__(name: str) -> Any:
         "review",
         "submit_initial_review",
         "submit_sync_review",
+        "update_issue",
     }:
         mod = importlib.import_module(".github_tools", __package__)
         return getattr(mod, name)

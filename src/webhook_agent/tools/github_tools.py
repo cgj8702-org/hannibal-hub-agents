@@ -9,7 +9,7 @@ import contextlib
 import json
 import logging
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from github import Github
 from google.adk.agents.context import Context
@@ -315,40 +315,189 @@ def list_dir(ctx: Context, dir_path: str = "", ref: str | None = None) -> str:
 def create_issue(
     ctx: Context,
     title: str,
-    body: str,
+    area: Literal[
+        "Review quality (wrong verdict, bad citation, hallucinated finding)",
+        "Deterministic analysis (AST, symbol graph, test impact, diff filter)",
+        "Webhook router / Pub/Sub",
+        "Worker, sweeps, or proactive evaluator",
+        "Model chain / rate limits",
+        "GitHub App auth / bot identity",
+        "Writeback policy / duplicate comments",
+        "Other",
+    ],
+    impact: Literal[
+        "Bot posted something wrong or misleading on a PR",
+        "Bot stayed silent when it should have acted",
+        "Bot looped, duplicated, or spammed comments",
+        "Event dropped, stuck, or dead-lettered",
+        "Cosmetic / minor",
+    ],
+    what_happened: str,
+    expected: str,
+    link: str = "",
+    steps_to_reproduce: str = "",
+    logs: str = "",
+    deployed_commit: str = "",
 ) -> str:
-    """Create a new GitHub issue in the repository.
-
-    Use this tool to autonomously spawn well-defined tasks, bug reports,
-    or refactoring task specifications for human maintainer review. Note that
-    the agent cannot label issues; labels must be attached by human maintainers.
+    """Create a new GitHub bug report issue formatted to .github/ISSUE_TEMPLATE/bug_report.yml.
 
     Args:
-        title: Issue title.
-        body: Markdown issue description and structured task specification.
+        title: Issue title (e.g. 'bug(<scope>): ...').
+        area: Problem area matching bug_report.yml options.
+        impact: Impact severity matching bug_report.yml options.
+        what_happened: What the bot or service actually did.
+        expected: What should have happened instead.
+        link: Optional permalink to the PR, review, or comment.
+        steps_to_reproduce: Optional reproduction steps.
+        logs: Optional redacted log lines.
+        deployed_commit: Optional deployed commit SHA.
 
     Returns:
         A string describing the result, including issue number and URL.
     """
-    may_create_issue = bool(
-        ctx.state.get("may_create_issue") or ctx.state.get("user:may_create_issue")
-    )
-    if not may_create_issue:
-        return (
-            "Error creating issue: Creation of issues is disallowed by policy "
-            "(may_create_issue is False for this event)."
-        )
+    from webhook_agent.review.formatter import render_bug_report_markdown
 
+    rendered_body = render_bug_report_markdown(
+        area=area,
+        impact=impact,
+        what_happened=what_happened,
+        expected=expected,
+        link=link,
+        steps_to_reproduce=steps_to_reproduce,
+        logs=logs,
+        deployed_commit=deployed_commit,
+    )
     gh = _get_gh_from_ctx(ctx)
     repo_name = _get_repo_full_name(ctx)
     try:
         repo = gh.get_repo(repo_name)
-        issue = repo.create_issue(title=title, body=body)
+        try:
+            issue = repo.create_issue(title=title, body=rendered_body, labels=["bug"])
+        except Exception:
+            issue = repo.create_issue(title=title, body=rendered_body)
         return (
             f"Successfully created issue #{issue.number} ({getattr(issue, 'html_url', 'created')})."
         )
     except Exception as e:
         return f"Error creating issue: {e}"
+
+
+def update_issue(
+    ctx: Context,
+    number: int,
+    area: Literal[
+        "Review quality (wrong verdict, bad citation, hallucinated finding)",
+        "Deterministic analysis (AST, symbol graph, test impact, diff filter)",
+        "Webhook router / Pub/Sub",
+        "Worker, sweeps, or proactive evaluator",
+        "Model chain / rate limits",
+        "GitHub App auth / bot identity",
+        "Writeback policy / duplicate comments",
+        "Other",
+    ],
+    impact: Literal[
+        "Bot posted something wrong or misleading on a PR",
+        "Bot stayed silent when it should have acted",
+        "Bot looped, duplicated, or spammed comments",
+        "Event dropped, stuck, or dead-lettered",
+        "Cosmetic / minor",
+    ],
+    what_happened: str,
+    expected: str,
+    title: str | None = None,
+    link: str = "",
+    steps_to_reproduce: str = "",
+    logs: str = "",
+    deployed_commit: str = "",
+) -> str:
+    """Update a bot-authored GitHub bug report issue formatted to .github/ISSUE_TEMPLATE/bug_report.yml.
+
+    Args:
+        number: Issue number to update (must be authored by this bot).
+        area: Problem area matching bug_report.yml options.
+        impact: Impact severity matching bug_report.yml options.
+        what_happened: What the bot or service actually did.
+        expected: What should have happened instead.
+        title: Optional replacement title.
+        link: Optional permalink to the PR, review, or comment.
+        steps_to_reproduce: Optional reproduction steps.
+        logs: Optional redacted log lines.
+        deployed_commit: Optional deployed commit SHA.
+
+    Returns:
+        Confirmation string or error message.
+    """
+    from webhook_agent.github.bot_identity import is_hannibal_bot_login
+    from webhook_agent.review.formatter import render_bug_report_markdown
+
+    rendered_body = render_bug_report_markdown(
+        area=area,
+        impact=impact,
+        what_happened=what_happened,
+        expected=expected,
+        link=link,
+        steps_to_reproduce=steps_to_reproduce,
+        logs=logs,
+        deployed_commit=deployed_commit,
+    )
+    gh = _get_gh_from_ctx(ctx)
+    repo_name = _get_repo_full_name(ctx)
+    try:
+        repo = gh.get_repo(repo_name)
+        issue = repo.get_issue(number)
+        author_login = str(getattr(getattr(issue, "user", None), "login", "") or "")
+        if not is_hannibal_bot_login(author_login):
+            return (
+                f"Error updating issue #{number}: Only bot-authored issues may be updated "
+                f"(author is '{author_login or 'unknown'}')."
+            )
+        edit_kwargs: dict[str, Any] = {"body": rendered_body}
+        if title is not None:
+            edit_kwargs["title"] = title
+        issue.edit(**edit_kwargs)
+        return (
+            f"Successfully updated issue #{issue.number} ({getattr(issue, 'html_url', 'updated')})."
+        )
+    except Exception as e:
+        return f"Error updating issue: {e}"
+
+
+def close_issue(
+    ctx: Context,
+    number: int,
+    state_reason: Literal["completed", "not_planned"] = "not_planned",
+) -> str:
+    """Close a bot-authored GitHub issue.
+
+    Args:
+        number: Issue number to close (must be authored by this bot).
+        state_reason: GitHub close reason ('completed' or 'not_planned').
+
+    Returns:
+        Confirmation string or error message.
+    """
+    from webhook_agent.github.bot_identity import is_hannibal_bot_login
+
+    gh = _get_gh_from_ctx(ctx)
+    repo_name = _get_repo_full_name(ctx)
+    try:
+        repo = gh.get_repo(repo_name)
+        issue = repo.get_issue(number)
+        author_login = str(getattr(getattr(issue, "user", None), "login", "") or "")
+        if not is_hannibal_bot_login(author_login):
+            return (
+                f"Error closing issue #{number}: Only bot-authored issues may be closed "
+                f"(author is '{author_login or 'unknown'}')."
+            )
+        try:
+            issue.edit(state="closed", state_reason=state_reason)
+        except TypeError:
+            issue.edit(state="closed")
+        return (
+            f"Successfully closed issue #{issue.number} ({getattr(issue, 'html_url', 'closed')})."
+        )
+    except Exception as e:
+        return f"Error closing issue: {e}"
 
 
 # ---------------------------------------------------------------------------

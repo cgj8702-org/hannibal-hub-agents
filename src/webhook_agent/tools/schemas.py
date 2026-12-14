@@ -252,21 +252,70 @@ class ListDirInput(ToolInputBase):
         return data
 
 
-class CreateIssueInput(ToolInputBase):
-    """Input schema for create_issue tool."""
+BugReportArea = Literal[
+    "Review quality (wrong verdict, bad citation, hallucinated finding)",
+    "Deterministic analysis (AST, symbol graph, test impact, diff filter)",
+    "Webhook router / Pub/Sub",
+    "Worker, sweeps, or proactive evaluator",
+    "Model chain / rate limits",
+    "GitHub App auth / bot identity",
+    "Writeback policy / duplicate comments",
+    "Other",
+]
 
-    title: str = Field(description="Issue title.")
-    body: str = Field(description="Markdown issue description and structured task specification.")
+BugReportImpact = Literal[
+    "Bot posted something wrong or misleading on a PR",
+    "Bot stayed silent when it should have acted",
+    "Bot looped, duplicated, or spammed comments",
+    "Event dropped, stuck, or dead-lettered",
+    "Cosmetic / minor",
+]
+
+
+class CreateIssueInput(ToolInputBase):
+    """Input schema for create_issue tool matching .github/ISSUE_TEMPLATE/bug_report.yml."""
+
+    title: str = Field(description="Issue title (e.g. 'bug(<scope>): ...').")
+    area: BugReportArea = Field(description="Problem area from bug_report.yml.")
+    impact: BugReportImpact = Field(description="User/system impact from bug_report.yml.")
+    what_happened: str = Field(description="What the bot or service actually did.")
+    expected: str = Field(description="What should have happened instead.")
+    link: str = Field(default="", description="Optional permalink to the PR, review, or comment.")
+    steps_to_reproduce: str = Field(default="", description="Optional steps to reproduce.")
+    logs: str = Field(default="", description="Optional redacted relevant log lines.")
+    deployed_commit: str = Field(default="", description="Optional deployed commit SHA.")
 
     @model_validator(mode="before")
     @classmethod
     def _coerce_aliases(cls, data: Any) -> Any:
-        if isinstance(data, dict):
-            if "title" not in data and "name" in data:
-                data["title"] = data["name"]
-            if "body" not in data and "description" in data:
-                data["body"] = data["description"]
+        if isinstance(data, dict) and "title" not in data and "name" in data:
+            data["title"] = data["name"]
         return data
+
+
+class UpdateIssueInput(ToolInputBase):
+    """Input schema for update_issue tool matching .github/ISSUE_TEMPLATE/bug_report.yml."""
+
+    number: int = Field(..., ge=1, description="Bot-authored issue number to update.")
+    title: str | None = Field(default=None, description="Optional updated issue title.")
+    area: BugReportArea = Field(description="Problem area from bug_report.yml.")
+    impact: BugReportImpact = Field(description="User/system impact from bug_report.yml.")
+    what_happened: str = Field(description="What the bot or service actually did.")
+    expected: str = Field(description="What should have happened instead.")
+    link: str = Field(default="", description="Optional permalink to the PR, review, or comment.")
+    steps_to_reproduce: str = Field(default="", description="Optional steps to reproduce.")
+    logs: str = Field(default="", description="Optional redacted relevant log lines.")
+    deployed_commit: str = Field(default="", description="Optional deployed commit SHA.")
+
+
+class CloseIssueInput(ToolInputBase):
+    """Input schema for close_issue tool."""
+
+    number: int = Field(..., ge=1, description="Bot-authored issue number to close.")
+    state_reason: Literal["completed", "not_planned"] = Field(
+        default="not_planned",
+        description="GitHub close reason ('completed' or 'not_planned').",
+    )
 
 
 class SearchFilesInput(ToolInputBase):
@@ -344,6 +393,8 @@ TOOL_INPUT_SCHEMAS: dict[str, type[ToolInputBase]] = {
     "submit_initial_review": SubmitInitialReviewInput,
     "submit_sync_review": SubmitSyncReviewInput,
     "create_issue": CreateIssueInput,
+    "update_issue": UpdateIssueInput,
+    "close_issue": CloseIssueInput,
     "search_files": SearchFilesInput,
     "run_pytest": RunPytestInput,
 }
@@ -351,6 +402,7 @@ TOOL_INPUT_SCHEMAS: dict[str, type[ToolInputBase]] = {
 
 __all__ = [
     "TOOL_INPUT_SCHEMAS",
+    "CloseIssueInput",
     "CreateIssueInput",
     "GetIssueInput",
     "ListDirInput",
@@ -361,4 +413,5 @@ __all__ = [
     "SubmitInitialReviewInput",
     "SubmitSyncReviewInput",
     "ToolInputBase",
+    "UpdateIssueInput",
 ]
