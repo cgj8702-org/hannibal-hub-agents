@@ -42,8 +42,11 @@ def test_is_automatic_pr_review_enabled_and_formal_eligibility(
 
 def test_review_lock_returns_same_lock_per_target() -> None:
     """_review_lock returns a stable lock per target_key."""
-    assert _review_lock("owner/repo#99") is _review_lock("owner/repo#99")
-    assert _review_lock("owner/repo#99") is not _review_lock("owner/repo#100")
+    lock1 = _review_lock("owner/repo#99")
+    lock2 = _review_lock("owner/repo#99")
+    lock3 = _review_lock("owner/repo#100")
+    assert lock1 is lock2
+    assert lock1 is not lock3
 
 
 def test_evaluate_writeback_policy_paths(monkeypatch: pytest.MonkeyPatch) -> None:
