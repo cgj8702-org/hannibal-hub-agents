@@ -100,3 +100,69 @@ def test_close_issue_rejects_human_authored_issue() -> None:
     res = close_issue(ctx, number=615)
     assert "Only bot-authored issues may be closed" in res
     mock_issue.edit.assert_not_called()
+
+
+def test_sync_review_rejects_unresolved_with_all_pass_and_zero_findings() -> None:
+    """submit_sync_review rejects contradictory UNRESOLVED + 5/5 PASS + 0 findings."""
+    from unittest.mock import patch
+
+    from webhook_agent.review.schemas import (
+        ScorecardItem,
+        SyncResolutionItem,
+        SyncReviewResponse,
+    )
+    from webhook_agent.tools.github_tools import submit_sync_review
+
+    ctx = MagicMock()
+    ctx.state = {
+        "formal_review_eligible": True,
+        "repo_full_name": "cgj8702-org/hannibal-hub-agents",
+        "skip_investigation_gate": False,
+        "deterministic_changed_files": ["src/app.py"],
+        "deterministic_diff_text": "--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n-old\n+new\n",
+    }
+
+    sr = SyncReviewResponse(
+        summary="All issues resolved.",
+        resolutions=[
+            SyncResolutionItem(
+                item_description="Missing test",
+                status="UNRESOLVED",
+                evidence="src/app.py:1 fixed",
+                category="SUGGESTION",
+            )
+        ],
+        scorecard=[
+            ScorecardItem(dimension="Logic & Boundaries", status="PASS", notes="Clean."),
+            ScorecardItem(dimension="Concurrency & State", status="PASS", notes="Clean."),
+            ScorecardItem(dimension="Security & Secrets", status="PASS", notes="Clean."),
+            ScorecardItem(dimension="Contract Integrity", status="PASS", notes="Clean."),
+            ScorecardItem(dimension="Test Coverage & Regressions", status="PASS", notes="Clean."),
+        ],
+        critical_issues=[],
+        minor_suggestions=[],
+        verified_invariants=["src/app.py:1: `new`"],
+        context_gaps=["Offline unit tests only."],
+        verdict="COMMENT",
+    )
+
+    with (
+        patch(
+            "webhook_agent.tools.github_tools._get_repo_full_name",
+            return_value="cgj8702-org/hannibal-hub-agents",
+        ),
+        patch("webhook_agent.tools.github_tools._get_gh_from_ctx") as mock_gh,
+    ):
+        mock_repo = MagicMock()
+        mock_pr = MagicMock()
+        mock_pr.state = "open"
+        mock_pr.merged = False
+        mock_file = MagicMock()
+        mock_file.filename = "src/app.py"
+        mock_file.patch = "@@ -1 +1 @@\n-old\n+new\n"
+        mock_pr.get_files.return_value = [mock_file]
+        mock_repo.get_pull.return_value = mock_pr
+        mock_gh.return_value.get_repo.return_value = mock_repo
+
+        res = submit_sync_review(ctx, pr_number=1, report=sr)
+        assert "Contradictory sync review" in res
