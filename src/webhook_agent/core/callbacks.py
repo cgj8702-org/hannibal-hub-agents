@@ -185,6 +185,9 @@ async def before_model_callback(
     """Execute pre-flight token metering, dynamic model TPM chunking, and rate limit waiting."""
     _check_pr_closed_short_circuit(callback_context.state)
     _normalize_tool_descriptions(llm_request)
+    from webhook_agent.core.tool_output_pruning import prune_session_tool_outputs
+
+    prune_session_tool_outputs(callback_context)
     active_tier = (
         callback_context.state.get("active_tier")
         or callback_context.state.get("user:active_tier")
