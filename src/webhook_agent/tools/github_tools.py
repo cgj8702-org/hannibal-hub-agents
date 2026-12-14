@@ -320,8 +320,11 @@ def create_issue(
     """Create a new GitHub issue in the repository.
 
     Use this tool to autonomously spawn well-defined tasks, bug reports,
-    or refactoring task specifications for human maintainer review. Note that
-    the agent cannot label issues; labels must be attached by human maintainers.
+    or refactoring task specifications for human maintainer review. Before filing
+    a bug report, inspect `.github/ISSUE_TEMPLATE/` (e.g., `bug_report.yml`) if
+    present and format `body` to match its sections. Note that the agent cannot
+    label, update, or close issues; never claim an existing issue was updated
+    or closed.
 
     Args:
         title: Issue title.
