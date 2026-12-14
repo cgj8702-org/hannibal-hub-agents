@@ -259,13 +259,20 @@ def extract_json_payload(text: str) -> dict[str, Any] | None:
     return None
 
 
-def truncate_log_payload(val: Any, max_length: int = 300) -> str:
+def truncate_log_payload(val: Any, max_length: int = 300, *, head_tail: bool = False) -> str:
     """Safely format and truncate tool/agent payloads for readable Cloud Logging output."""
     if val is None:
         return ""
     text = str(val)
     if len(text) <= max_length:
         return text
+    if head_tail and max_length >= 80:
+        head_len = max(1, (max_length * 3) // 5)
+        tail_len = max(1, max_length - head_len)
+        head = text[:head_len].rstrip()
+        tail = text[-tail_len:].lstrip()
+        omitted = len(text) - len(head) - len(tail)
+        return f"{head}\n... [truncated {omitted} chars] ...\n{tail}"
     return text[:max_length] + f"... [truncated {len(text) - max_length} chars]"
 
 

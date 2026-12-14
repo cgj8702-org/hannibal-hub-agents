@@ -155,6 +155,20 @@ def _is_final_response_event(event: Any) -> bool:
     return True
 
 
+_REALTIME_LOGGED_TOOLS = frozenset(
+    {
+        "run_pytest",
+        "review",
+        "submit_initial_review",
+        "submit_sync_review",
+        "create_issue",
+        "update_issue",
+        "close_issue",
+        "resolve_review_thread",
+    }
+)
+
+
 async def _execute_adk_runner(
     active_runner: Any,
     user_id: str,
@@ -194,10 +208,8 @@ async def _execute_adk_runner(
             if hasattr(event, "get_function_responses"):
                 responses = event.get_function_responses()
                 if responses:
-                    logger.debug(
-                        "🔧 Received %d tool responses from ADK",
-                        len(responses),
-                    )
+                    from webhook_agent.review.formatter import truncate_log_payload
+
                     for response in responses:
                         resp_data = response.response
                         is_success = True
@@ -212,9 +224,45 @@ async def _execute_adk_runner(
                         ):
                             is_success = False
 
+                        tool_name = str(response.name or "")
+                        raw_preview = (
+                            resp_data["result"]
+                            if isinstance(resp_data, dict) and "result" in resp_data
+                            else resp_data
+                        )
+                        preview = truncate_log_payload(raw_preview, 600, head_tail=True)
+                        if not is_success:
+                            logger.error(
+                                "💥 [Tool Failed] %s: %s",
+                                tool_name,
+                                preview,
+                                extra={
+                                    "json_fields": {
+                                        "event_type": "tool_result",
+                                        "tool": tool_name,
+                                        "status": "FAIL",
+                                        "action_result": raw_preview,
+                                    }
+                                },
+                            )
+                        elif tool_name in _REALTIME_LOGGED_TOOLS:
+                            logger.debug(
+                                "✅ [Tool Completed] %s: %s",
+                                tool_name,
+                                preview,
+                                extra={
+                                    "json_fields": {
+                                        "event_type": "tool_result",
+                                        "tool": tool_name,
+                                        "status": "OK",
+                                        "action_result": raw_preview,
+                                    }
+                                },
+                            )
+
                         results.append(
                             ActionResult(
-                                tool=str(response.name or ""),
+                                tool=tool_name,
                                 success=is_success,
                                 detail=f"tool executed: {response.response}",
                                 action_result=resp_data,
@@ -715,6 +763,52 @@ def execute_agent_event(
     trace_id: str,
 ) -> list[ActionResult]:
     """Execute the ADK agent for an event, managing retries, checkpoints, and fallback submission."""
+    from webhook_agent.telemetry.logging import update_log_context, use_log_context
+
+    raw_val = event_data.get("raw_payload")
+    raw_initial: dict[str, Any] = raw_val if isinstance(raw_val, dict) else {}
+    initial_repo_obj = (
+        event_data.get("repository")
+        if isinstance(event_data.get("repository"), dict)
+        else raw_initial.get("repository")
+    )
+    initial_repo = (
+        initial_repo_obj.get("full_name", "")
+        if isinstance(initial_repo_obj, dict)
+        else str(event_data.get("repo_name") or "")
+    )
+    initial_pr_obj = raw_initial.get("pull_request")
+    initial_issue_obj = raw_initial.get("issue")
+    initial_pr = (
+        initial_pr_obj.get("number")
+        if isinstance(initial_pr_obj, dict)
+        else (initial_issue_obj.get("number") if isinstance(initial_issue_obj, dict) else None)
+    )
+    with use_log_context(
+        repo=initial_repo,
+        item_id=str(initial_pr) if initial_pr is not None else "",
+        event=str(event_data.get("canonical") or ""),
+        delivery_id=str(event_data.get("delivery_id") or ""),
+        trace_id=trace_id,
+        model=str(getattr(agent, "_current_model_name", "") or ""),
+    ):
+        return _execute_agent_event_impl(
+            agent,
+            event_data,
+            gh_client,
+            trace_id,
+            update_log_context_fn=update_log_context,
+        )
+
+
+def _execute_agent_event_impl(
+    agent: WebhookAgent,
+    event_data: dict[str, Any],
+    gh_client: Github,
+    trace_id: str,
+    *,
+    update_log_context_fn: Any = None,
+) -> list[ActionResult]:
     repo_full_name = (
         event_data.get("repository", {}).get("full_name")
         if event_data.get("repository")
@@ -813,15 +907,6 @@ def execute_agent_event(
             raw["base_sha"] = base_sha
         if not event_data.get("base_sha"):
             event_data["base_sha"] = base_sha
-
-    logger.debug(
-        "🔍 [execute_agent_event] is_pr_context=%s, head_sha=%s, repo=%s, pr_number=%s, review_commit_id=%s",
-        is_pr_context,
-        head_sha[:7] if head_sha else "N/A",
-        repo_full_name,
-        pr_number,
-        review_commit_id[:7] if review_commit_id else "N/A",
-    )
 
     sender = event_data.get("sender") or {}
     sender_login = sender.get("login", "") if isinstance(sender, dict) else str(sender or "")
@@ -949,6 +1034,8 @@ def execute_agent_event(
 
     if agent._current_model_name != selected_model or tier_changed or key_changed:
         agent._current_tier = active_tier
+        if update_log_context_fn is not None:
+            update_log_context_fn(model=selected_model, tier=active_tier)
         logger.info(
             "🔀 Dynamic Model Router: assigned model %s for event '%s' (tier: %s, trace: %s)",
             selected_model,
@@ -1002,19 +1089,7 @@ def execute_agent_event(
         )
         event_data["deterministic_precompiled_ast"] = True
     elif not (is_pr_context and head_sha):
-        # Only build outside workspace if we won't have a workspace to rebuild in
-        logger.debug(
-            "🔧 [Initial Build] Building user message OUTSIDE workspace (is_pr_context=%s, head_sha=%s)",
-            is_pr_context,
-            head_sha[:7] if head_sha else "N/A",
-        )
         user_message = agent._build_user_message(event_data)
-    else:
-        logger.debug(
-            "⏭️ [Initial Build] SKIPPING initial build - will build INSIDE workspace (is_pr_context=%s, head_sha=%s)",
-            is_pr_context,
-            head_sha[:7] if head_sha else "N/A",
-        )
     # If is_pr_context and head_sha, we'll build inside the workspace context below
 
     # Initialize deterministic_state with populated event_data values
@@ -1686,16 +1761,7 @@ def execute_agent_event(
 
     async def _execute_with_workspace() -> None:
         nonlocal user_message
-        logger.debug(
-            "🔍 [_execute_with_workspace] Entry: is_pr_context=%s, head_sha=%s, user_message is None=%s",
-            is_pr_context,
-            head_sha[:7] if head_sha else "N/A",
-            user_message is None,
-        )
         if not is_pr_context or not head_sha:
-            logger.debug(
-                "🔧 [_execute_with_workspace] No PR context or head_sha - building OUTSIDE workspace"
-            )
             if user_message is None:
                 user_message = agent._build_user_message(event_data)
                 deterministic_state["deterministic_precompiled_ast"] = bool(
@@ -1725,16 +1791,8 @@ def execute_agent_event(
             _finalize_results()
             return
 
-        logger.debug("🔧 [_execute_with_workspace] Entering pr_workspace context manager")
         async with pr_workspace(gh_client, repo_full_name, head_sha) as ws_env:
-            logger.debug(
-                "🔍 [_execute_with_workspace] pr_workspace returned: ws_env is None=%s",
-                ws_env is None,
-            )
             if ws_env is not None:
-                logger.debug(
-                    "✅ [_execute_with_workspace] Got workspace environment - building INSIDE workspace"
-                )
                 with use_environment(ws_env):
                     # (Re)build the user message inside the active PR workspace so that
                     # compile_pre_audit_dossier() can read get_active_environment() and

@@ -252,8 +252,45 @@ async def test_after_model_callback_reconciles_missing_thoughts(
     assert fields.get("candidates_tokens") == 25
     assert fields.get("thoughts_tokens") == 70
     assert fields.get("repo") == "test-org/test-repo"
-    assert fields.get("item_id") == 474
+    assert fields.get("item_id") == "474"
     assert fields.get("tier") == "paid"
+    assert fields.get("cache_name") is None
+    assert not any("after_model_callback: recorded" in r.getMessage() for r in caplog.records)
+    assert not any("Context Cache HIT" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.anyio
+async def test_after_model_callback_includes_cache_name_without_duplicate_logs(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Cache name is attached to [LLM Token Usage] without duplicate cache/recorded log lines."""
+    import logging
+    from unittest.mock import AsyncMock
+
+    from webhook_agent.models.rate_limiter import rpm_waiter
+
+    ctx = MagicMock()
+    ctx.state = {"active_model": "gemini-3.5-flash", "repo_full_name": "org/r", "pr_number": 9}
+    resp = MagicMock()
+    resp.usage_metadata.total_token_count = 200
+    resp.usage_metadata.prompt_token_count = 150
+    resp.usage_metadata.candidates_token_count = 50
+    resp.usage_metadata.cached_content_token_count = 100
+    resp.usage_metadata.thoughts_token_count = 0
+    resp.usage_metadata.thought_tokens = 0
+    resp.usage_metadata.reasoning_tokens = 0
+    resp.cache_metadata.cache_name = "cachedContents/cache-xyz"
+    monkeypatch.setattr(rpm_waiter, "record_actual_tokens", AsyncMock())
+
+    with caplog.at_level(logging.DEBUG):
+        await after_model_callback(ctx, resp)
+
+    token_records = [r for r in caplog.records if "[LLM Token Usage]" in r.getMessage()]
+    assert len(token_records) == 1
+    assert token_records[0].json_fields["cache_name"] == "cachedContents/cache-xyz"
+    assert token_records[0].json_fields["item_id"] == "9"
+    assert not any("Context Cache" in r.getMessage() for r in caplog.records)
+    assert not any("after_model_callback: recorded" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.anyio

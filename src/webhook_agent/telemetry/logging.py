@@ -6,12 +6,99 @@ Provides universal JSON formatting and structured event helpers across the repos
 from __future__ import annotations
 
 import collections.abc
+import contextlib
+import contextvars
 import json
 import logging
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
 
 logger = logging.getLogger("webhook_agent.telemetry.logging")
+
+_LOG_CONTEXT: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "_webhook_log_context", default=None
+)
+_INDEXED_LABEL_KEYS: tuple[str, ...] = ("delivery_id", "repo", "item_id", "trace_id", "event")
+
+
+def _normalize_context_fields(fields: collections.abc.Mapping[str, Any]) -> dict[str, Any]:
+    """Drop empty context values and coerce indexed identifier fields to consistent types."""
+    normalized: dict[str, Any] = {}
+    for key, val in fields.items():
+        if val is None or val == "":
+            continue
+        if key == "item_id":
+            normalized[key] = str(val)
+        else:
+            normalized[key] = val
+    return normalized
+
+
+def get_log_context() -> dict[str, Any]:
+    """Return a copy of the active structured logging context for the current task/thread."""
+    return dict(_LOG_CONTEXT.get() or {})
+
+
+def push_log_context(**fields: Any) -> contextvars.Token[dict[str, Any] | None]:
+    """Push normalized correlation fields onto the ContextVar stack and return the reset token."""
+    merged = dict(_LOG_CONTEXT.get() or {})
+    merged.update(_normalize_context_fields(fields))
+    return _LOG_CONTEXT.set(merged)
+
+
+def pop_log_context(token: contextvars.Token[dict[str, Any] | None]) -> None:
+    """Restore the structured logging context prior to the matching push_log_context."""
+    _LOG_CONTEXT.reset(token)
+
+
+def update_log_context(**fields: Any) -> None:
+    """Merge non-empty correlation fields into the active logging context."""
+    clean = _normalize_context_fields(fields)
+    if not clean:
+        return
+    merged = dict(_LOG_CONTEXT.get() or {})
+    merged.update(clean)
+    _LOG_CONTEXT.set(merged)
+
+
+@contextlib.contextmanager
+def use_log_context(**fields: Any) -> Iterator[None]:
+    """Bind structured logging context for the duration of a sync/async block."""
+    token = push_log_context(**fields)
+    try:
+        yield
+    finally:
+        pop_log_context(token)
+
+
+class LogContextFilter(logging.Filter):
+    """Attach active ContextVar correlation fields to every LogRecord for Cloud Logging searchability."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        ctx = _LOG_CONTEXT.get() or {}
+        existing = getattr(record, "json_fields", None)
+        if ctx or isinstance(existing, collections.abc.Mapping):
+            merged: dict[str, Any] = dict(ctx)
+            if isinstance(existing, collections.abc.Mapping):
+                merged.update(existing)
+            if merged.get("item_id") is not None and merged.get("item_id") != "":
+                merged["item_id"] = str(merged["item_id"])
+            record.json_fields = merged
+
+            existing_labels = getattr(record, "labels", None)
+            label_dict: dict[str, str] = (
+                {str(k): str(v) for k, v in existing_labels.items()}
+                if isinstance(existing_labels, collections.abc.Mapping)
+                else {}
+            )
+            for label_key in _INDEXED_LABEL_KEYS:
+                val = merged.get(label_key)
+                if val is not None and val != "" and label_key not in label_dict:
+                    label_dict[label_key] = str(val)
+            if label_dict:
+                record.labels = label_dict
+        return True
 
 
 class UniversalJsonFormatter(logging.Formatter):
@@ -19,9 +106,9 @@ class UniversalJsonFormatter(logging.Formatter):
 
     Guarantees:
     - Never mutates or deletes record.json_fields, preserving caplog assertions and unit test inspections.
-    - If formatting for CloudLoggingHandler, outputs clean strings when json_fields is already present
-      to prevent double-wrapping jsonPayload.
-    - Produces strict, single-line JSON with ISO-8601 UTC timestamp, logger name, severity, and metadata.
+    - When formatting for CloudLoggingHandler, avoids duplicating top-level LogEntry fields inside jsonPayload
+      while preserving exception tracebacks and JSON string payloads.
+    - Produces strict, single-line JSON with ISO-8601 UTC timestamp, logger name, severity, and context.
     """
 
     def __init__(
@@ -39,15 +126,24 @@ class UniversalJsonFormatter(logging.Formatter):
         self.is_cloud_logging_handler = is_cloud_logging_handler
 
     def format(self, record: logging.LogRecord) -> str:
-        # Check if record carries structured extra json_fields
+        # Check if record carries structured extra json_fields or active correlation context
         json_fields = getattr(record, "json_fields", None)
-        has_json_fields = isinstance(json_fields, collections.abc.Mapping)
+        ctx = _LOG_CONTEXT.get() or {}
 
-        # When running on CloudLoggingHandler and record already has json_fields,
-        # CloudLoggingHandler._format_and_parse_message already merges json_fields + message into jsonPayload.
-        # Returning record.getMessage() prevents nesting the JSON payload inside a "message" sub-dictionary.
-        if self.is_cloud_logging_handler and has_json_fields:
-            return record.getMessage()
+        # When running on CloudLoggingHandler, CloudLoggingHandler + CloudLoggingFilter already handle
+        # timestamp, severity, labels.python_logger, sourceLocation, and json_fields -> jsonPayload.
+        # Returning formatted message text (with exception traceback if present) avoids duplicating
+        # top-level LogEntry fields inside jsonPayload.
+        if self.is_cloud_logging_handler:
+            if isinstance(record.msg, collections.abc.Mapping):
+                msg = str(record.msg.get("event") or record.msg.get("message") or "")
+            else:
+                msg = record.getMessage()
+            record.message = msg
+            if record.exc_info:
+                exc_text = self.formatException(record.exc_info)
+                msg = f"{msg}\n{exc_text}" if msg else exc_text
+            return msg
 
         # Base JSON payload fields
         iso_timestamp = (
@@ -59,6 +155,8 @@ class UniversalJsonFormatter(logging.Formatter):
             "severity": record.levelname,
             "logger": record.name,
         }
+        if ctx:
+            payload.update(ctx)
 
         # Source code location metadata
         if self.include_source_location:
@@ -73,8 +171,10 @@ class UniversalJsonFormatter(logging.Formatter):
             payload.update(record.msg)
             if "message" not in record.msg:
                 payload["message"] = str(record.msg.get("event") or "")
+            record.message = str(payload.get("message") or "")
         else:
             formatted_msg = record.getMessage()
+            record.message = formatted_msg
             # If formatted_msg is JSON, parse and unpack its fields
             if formatted_msg.startswith("{") and formatted_msg.endswith("}"):
                 try:
@@ -92,7 +192,8 @@ class UniversalJsonFormatter(logging.Formatter):
 
         # Extract structured extra fields without mutating or deleting the record's attribute
         if isinstance(json_fields, collections.abc.Mapping):
-            payload.update(json_fields)
+            for k, v in json_fields.items():
+                payload[k] = str(v) if k == "item_id" and v not in (None, "") else v
 
         # Attach formatted exception traceback if present
         if record.exc_info:

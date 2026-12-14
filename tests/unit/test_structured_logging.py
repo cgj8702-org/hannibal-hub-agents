@@ -281,3 +281,58 @@ def test_webhook_processor_logs_canonical_event_and_executed_model(
     assert action_records[0].json_fields["model"] == "gemini-3.1-flash-lite"
     assert completed_records[0].json_fields["model"] == "gemini-3.1-flash-lite"
     assert completed_records[0].json_fields["tier"] == "paid"
+
+
+def test_processor_skips_redundant_ok_read_tool_logs_while_keeping_failures_and_writebacks(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OK read/search/pytest actions are omitted from end-of-run Agent action dump; failures & writebacks remain."""
+    monkeypatch.setenv("ENABLE_AUTOMATIC_PR_REVIEWS", "1")
+    processor = WebhookProcessor()
+
+    results = [
+        ActionResult(tool="read_file", success=True, detail="src/app.py:1-10"),
+        ActionResult(tool="run_pytest", success=True, detail="pytest tests/unit -> PASSED"),
+        ActionResult(tool="search_files", success=False, detail="Error: invalid pattern"),
+        ActionResult(
+            tool="submit_initial_review",
+            success=True,
+            detail="Submitted APPROVE",
+            action_result={"verdict": "APPROVE"},
+        ),
+    ]
+
+    payload = {
+        "event_name": "pull_request",
+        "action": "opened",
+        "canonical": "pull_request.opened",
+        "delivery_id": "del-slim-1",
+        "repository": {"full_name": "test-org/test-repo"},
+        "raw_payload": {
+            "pull_request": {"number": 99, "state": "open", "head": {"sha": "deadbeef1234"}},
+            "repository": {"full_name": "test-org/test-repo"},
+            "sender": {"login": "test-user"},
+        },
+    }
+
+    with (
+        patch("webhook_agent.processor.load_cached_token", return_value=MagicMock(token="fake")),
+        patch("webhook_agent.processor.Github"),
+        patch("webhook_agent.processor.WebhookAgent") as mock_core_cls,
+        patch(
+            "webhook_agent.events.tier1_router.evaluate_ci", return_value=MagicMock(value="pass")
+        ),
+        patch("webhook_agent.events.tier1_router.last_bot_review_sha", return_value=(False, None)),
+        caplog.at_level(logging.DEBUG),
+    ):
+        mock_agent = MagicMock()
+        mock_agent.plan_and_execute.return_value = results
+        mock_core_cls.return_value = mock_agent
+        processor.process_event(payload, ci_verified=True)
+
+    action_msgs = [r.getMessage() for r in caplog.records if "Agent action [" in r.getMessage()]
+    assert len(action_msgs) == 2
+    assert any("Agent action [FAIL] (tool: search_files)" in m for m in action_msgs)
+    assert any("Agent action [OK] (tool: submit_initial_review)" in m for m in action_msgs)
+    assert not any("tool: read_file" in m for m in action_msgs)
+    assert not any("tool: run_pytest" in m for m in action_msgs)
