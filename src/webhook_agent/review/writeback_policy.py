@@ -108,70 +108,40 @@ def evaluate_writeback_policy(
         trace_id[-4:] if len(trace_id) >= 4 else trace_id,
     )
 
-    if is_bot_event_fn is not None and is_bot_event_fn(event_data):
-        sender = event_data.get("sender", {})
-        logger.debug(
-            "🤖 Bot event detected: sender=%s, canonical=%s",
-            sender.get("login", "unknown"),
-            canonical,
-        )
-        logger.info(
-            "writeback blocked: bot-originated event '%s' (trace: %s)",
-            canonical,
-            trace_id[-4:] if len(trace_id) >= 4 else trace_id,
-        )
-        return [
-            ActionResult(
-                tool="plan",
-                success=False,
-                detail=f"writeback policy: bot-originated event '{canonical}' blocked",
-            )
-        ]
+    from webhook_agent.core.policy import Mode, resolve_event_policy
+    from webhook_agent.events.event_filter import route_event
 
-    # Check read-only events
-    read_only_events: set[str] = {
-        "ping",
-        "unknown",
-    }
-    if canonical in read_only_events:
-        logger.debug(
-            "📖 Read-only event detected: canonical=%s",
-            canonical,
+    if not canonical:
+        canonical = route_event(event_data)
+        event_data = {**event_data, "canonical": canonical}
+
+    policy = resolve_event_policy(event_data, dry_run=dry_run)
+    if policy.mode == Mode.IGNORE:
+        detail = (
+            f"writeback policy: event '{canonical}' is read-only"
+            if canonical in {"ping", "unknown"}
+            else f"writeback policy: {policy.reason}"
         )
-        logger.info(
-            "writeback policy: event '%s' is read-only (trace: %s)",
-            canonical,
-            trace_id[-4:] if len(trace_id) >= 4 else trace_id,
-        )
-        return [
-            ActionResult(
-                tool="plan",
-                success=False,
-                detail=f"writeback policy: event '{canonical}' is read-only",
-            )
-        ]
+        logger.info("%s (trace: %s)", detail, trace_id[-4:] if len(trace_id) >= 4 else trace_id)
+        return [ActionResult(tool="plan", success=False, detail=detail)]
 
     # Short-circuit execution if PR is closed or merged
     raw = event_data.get("raw_payload") or {}
     pr_data = raw.get("pull_request") or (raw.get("issue") or {}).get("pull_request") or {}
     if isinstance(raw.get("issue"), dict) and not pr_data:
         pr_data = raw.get("issue") or {}
-
     repo_name = event_data.get("repo_name") or (raw.get("repository") or {}).get("full_name") or ""
     pr_number = pr_data.get("number") if isinstance(pr_data, dict) else None
-
     try:
         from webhook_agent.core.cancellation import pr_closed_registry
     except ImportError:
         pr_closed_registry = None  # type: ignore[assignment]
-
     is_registry_closed = bool(
         repo_name
         and pr_number
         and pr_closed_registry
         and pr_closed_registry.is_closed(repo_name, int(pr_number))
     )
-
     raw_state = pr_data.get("state") if isinstance(pr_data, dict) else ""
     pr_state = raw_state.lower() if isinstance(raw_state, str) else ""
     merged_at_val = pr_data.get("merged_at") if isinstance(pr_data, dict) else None
@@ -182,12 +152,6 @@ def evaluate_writeback_policy(
         else False
     )
     if pr_state == "closed" or is_merged or is_registry_closed:
-        logger.debug(
-            "🔒 PR is closed or merged (state=%s, merged=%s, registry=%s); short-circuiting execution",
-            pr_state,
-            is_merged,
-            is_registry_closed,
-        )
         return [
             ActionResult(
                 tool="skip_closed_pr",
