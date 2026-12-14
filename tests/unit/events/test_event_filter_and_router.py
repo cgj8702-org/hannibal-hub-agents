@@ -502,3 +502,36 @@ def test_tier1_closed_registry_completes_resumed_and_slash_bypasses_dup_gate(mon
         )
     assert status == Tier1Status.ADVANCE
     mock_mark_done.assert_not_called()
+
+
+def test_tier1_records_issue_status_changed_without_advancing_to_llm() -> None:
+    """Non-opened/reopened issues.* events (like issues.status_changed) terminate in Tier 1."""
+    from webhook_agent.events.tier1_router import Tier1Status, handle_tier_1_programmatic
+
+    payload = {
+        "canonical": "issues.status_changed",
+        "repository": {"full_name": "cgj8702-org/hannibal-hub-agents"},
+        "sender": {"login": "cgj8702-agents"},
+        "raw_payload": {"issue": {"number": 622, "state": "open"}},
+    }
+    status = handle_tier_1_programmatic(
+        None,
+        payload,
+        "issues.status_changed",
+        "deliv-1",
+    )
+    assert status == Tier1Status.TERMINAL
+
+    opened_payload = {
+        "canonical": "issues.opened",
+        "repository": {"full_name": "cgj8702-org/hannibal-hub-agents"},
+        "sender": {"login": "cgj8702-agents"},
+        "raw_payload": {"issue": {"number": 622, "state": "open"}},
+    }
+    opened_status = handle_tier_1_programmatic(
+        None,
+        opened_payload,
+        "issues.opened",
+        "deliv-2",
+    )
+    assert opened_status == Tier1Status.ADVANCE
