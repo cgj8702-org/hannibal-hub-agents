@@ -4265,6 +4265,6 @@ def test_execute_agent_event_allows_explicit_slash_review_past_completed_checkpo
         patch.object(agent, "_run_agent_turns", return_value=([], None, False)) as mock_turns,
     ):
         mock_cp.get_checkpoint.return_value = {"status": "completed"}
-        result = execute_agent_event(agent, event_data, gh_client=MagicMock(), trace_id="trace-1")
+        execute_agent_event(agent, event_data, gh_client=MagicMock(), trace_id="trace-1")
         mock_cp.get_checkpoint.assert_called_once()
-        assert result is not None
+        mock_cp.save_checkpoint.assert_called_once()
