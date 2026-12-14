@@ -152,8 +152,6 @@ class EventPolicy:
 
     mode: Mode
     # Runtime configuration
-    prefetch_diff: bool = False
-    thinking_budget: int = 1024
     session_key: str = ""
     reason: str = ""
     is_explicit_request: bool = False
@@ -227,11 +225,8 @@ def resolve_event_policy(
     # Issue events must be triaged/discussed, never reviewed as PRs.
     if is_pr and canonical in FORMAL_REVIEW_EVENTS:
         session_key = _derive_session_key(event_data, raw, canonical)
-        auditor_budget = get_auditor_thinking_budget()
         return EventPolicy(
             mode=Mode.FORMAL_AUDIT,
-            prefetch_diff=True,
-            thinking_budget=auditor_budget,
             session_key=session_key,
             reason=f"formal review event: {canonical}",
         )
@@ -240,11 +235,8 @@ def resolve_event_policy(
     # Only PRs can enter formal audit; review commands on issues remain in triage/discussion
     if is_pr and has_review_slash_command(comment_body):
         session_key = _derive_session_key(event_data, raw, canonical)
-        auditor_budget = get_auditor_thinking_budget()
         return EventPolicy(
             mode=Mode.FORMAL_AUDIT,
-            prefetch_diff=True,
-            thinking_budget=auditor_budget,
             session_key=session_key,
             reason=f"review intent: {canonical}",
             is_explicit_request=True,
@@ -267,8 +259,6 @@ def resolve_event_policy(
         session_key = _derive_session_key(event_data, raw, canonical)
         return EventPolicy(
             mode=Mode.THREAD_COLLAB,
-            prefetch_diff=True,
-            thinking_budget=512,
             session_key=session_key,
             reason=f"review thread collaboration: {canonical}",
         )
@@ -278,7 +268,6 @@ def resolve_event_policy(
         session_key = _derive_session_key(event_data, raw, canonical)
         return EventPolicy(
             mode=Mode.ISSUE_TRIAGE,
-            thinking_budget=1024,
             session_key=session_key,
             reason=f"issue event: {canonical}",
         )
@@ -288,7 +277,6 @@ def resolve_event_policy(
         session_key = _derive_session_key(event_data, raw, canonical)
         return EventPolicy(
             mode=Mode.GENERAL_PAIR_PROGRAMMING,
-            thinking_budget=512,
             session_key=session_key,
             reason=f"general discussion: {canonical}",
         )
