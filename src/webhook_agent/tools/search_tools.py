@@ -254,9 +254,16 @@ def _bound_pytest_output(text: str, limit: int = _PYTEST_MAX_OUTPUT_CHARS) -> st
     """Truncate long pytest output cleanly while retaining the failure summary tail."""
     if len(text) <= limit:
         return text
+    if limit < 80:
+        return text[: max(0, limit)]
     head_len = limit // 3
-    tail_len = limit - head_len - 40
-    return text[:head_len].rstrip() + "\n... [output truncated] ...\n" + text[-tail_len:].lstrip()
+    tail_len = max(1, limit - head_len - 64)
+    head = text[:head_len].rstrip()
+    tail = text[-tail_len:].lstrip()
+    omitted = text[len(head) : len(text) - len(tail)]
+    omitted_lines = omitted.count("\n")
+    marker = f"\n... [{len(omitted)} chars / {omitted_lines} lines omitted] ...\n"
+    return f"{head}{marker}{tail}"
 
 
 async def run_pytest(
