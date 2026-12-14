@@ -370,3 +370,17 @@ def test_run_pytest_supports_pytest_asyncio_and_auto_mode() -> None:
             assert "2 passed" in res
 
     asyncio.run(_run())
+
+
+def test_bound_pytest_output_reports_omitted_counts_and_small_limit() -> None:
+    """_bound_pytest_output preserves head+tail with omitted counts and handles tiny limits."""
+    from webhook_agent.tools.search_tools import _bound_pytest_output
+
+    lines = [f"line {i}: ok" for i in range(120)]
+    text = "\n".join(lines) + "\nFAILED test_important - AssertionError"
+    bounded = _bound_pytest_output(text, limit=300)
+    assert "line 0: ok" in bounded
+    assert "FAILED test_important - AssertionError" in bounded
+    assert "chars /" in bounded
+    assert "lines omitted]" in bounded
+    assert _bound_pytest_output("abcdef", limit=4) == "abcd"
