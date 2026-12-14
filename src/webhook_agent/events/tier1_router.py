@@ -442,4 +442,26 @@ def handle_tier_1_programmatic(
             payload.pop("_claimed_audit_cache_key", None)
         raise
 
+    # Non-opened/reopened issue metadata updates (e.g. issues.status_changed, labeled, edited)
+    # are recorded in Tier 1 without invoking the LLM or posting duplicate comments.
+    if (
+        not is_pr_event
+        and canonical.startswith("issues.")
+        and canonical
+        not in {
+            "issues.opened",
+            "issues.reopened",
+        }
+    ):
+        sender = (payload.get("sender") or {}).get("login", "unknown")
+        issue_num = issue_data.get("number") if isinstance(issue_data, dict) else None
+        logger.info(
+            "📝 Recorded Tier 1 issue metadata event %s for %s#%s (sender=%s); skipping LLM reply.",
+            canonical,
+            repo_name,
+            issue_num,
+            sender,
+        )
+        return Tier1Status.TERMINAL
+
     return Tier1Status.ADVANCE
