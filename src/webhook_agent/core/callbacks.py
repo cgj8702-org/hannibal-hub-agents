@@ -744,10 +744,6 @@ def _check_review_section_completeness(
         missing.append(
             "`verified_invariants` (Section 6: cite >= 1 diff-grounded `path:line` or `test_*` guarantee)"
         )
-    if not _has_populated_entries(report.get("semantic_invariants")):
-        missing.append(
-            "`semantic_invariants` (Section 7: state 1-2 system/contract guarantees anchored in repo entities)"
-        )
     has_section_8 = _has_populated_entries(report.get("context_gaps")) or _has_populated_entries(
         report.get("unverified_claims")
     )

@@ -462,24 +462,6 @@ def normalize_code_review_payload(data: Any) -> Any:
                     clean_inv.append(inv_text)
     normalized["verified_invariants"] = clean_inv
 
-    raw_semantic = normalized.get("semantic_invariants") or normalized.get(
-        "model_asserted_invariants"
-    )
-    clean_semantic: list[str] = []
-    if isinstance(raw_semantic, list):
-        for item in raw_semantic:
-            if isinstance(item, BaseModel):
-                item = item.model_dump()
-            if isinstance(item, str) and item.strip():
-                clean_semantic.append(clean_field_string(item.strip()))
-            elif isinstance(item, dict):
-                inv_text = str(
-                    item.get("invariant") or item.get("description") or item.get("evidence") or ""
-                ).strip()
-                if inv_text:
-                    clean_semantic.append(clean_field_string(inv_text))
-    normalized["semantic_invariants"] = clean_semantic
-
     raw_unverified = (
         normalized.get("unverified_claims")
         or normalized.get("residual_uncertainty")
@@ -893,24 +875,6 @@ def normalize_sync_review_payload(data: Any) -> Any:
                 if path_val and line_val:
                     clean_inv.append(f"{inv_text} (`{path_val}:{line_val}`)")
     normalized["verified_invariants"] = clean_inv
-
-    raw_semantic = normalized.get("semantic_invariants") or normalized.get(
-        "model_asserted_invariants"
-    )
-    clean_semantic: list[str] = []
-    if isinstance(raw_semantic, list):
-        for item in raw_semantic:
-            if isinstance(item, BaseModel):
-                item = item.model_dump()
-            if isinstance(item, str) and item.strip():
-                clean_semantic.append(clean_field_string(item.strip()))
-            elif isinstance(item, dict):
-                inv_text = str(
-                    item.get("invariant") or item.get("description") or item.get("evidence") or ""
-                ).strip()
-                if inv_text:
-                    clean_semantic.append(clean_field_string(inv_text))
-    normalized["semantic_invariants"] = clean_semantic
     _normalize_context_gaps(normalized)
 
     return normalized

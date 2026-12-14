@@ -1227,7 +1227,6 @@ async def test_before_tool_callback_blocks_incomplete_sections_5_to_8() -> None:
         assert "Incomplete Review Sections Gate" in blocked_all["error"]
         for field_name in (
             "verified_invariants",
-            "semantic_invariants",
             "context_gaps",
         ):
             assert field_name in blocked_all["error"]

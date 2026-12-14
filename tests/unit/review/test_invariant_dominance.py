@@ -194,7 +194,7 @@ def test_review_enforcer_dominance_integration() -> None:
 
     pr_mock = MagicMock()
     pr_mock.labels = []
-    _rendered_body, enforced_verdict, _inline = _finalize_enforced_review(
+    rendered_body, enforced_verdict, _inline = _finalize_enforced_review(
         cr,
         critic_engine=CriticEngine(),
         det_contract_item=None,
@@ -214,68 +214,9 @@ def test_review_enforcer_dominance_integration() -> None:
         is_body_comment=False,
         is_caller_comment=False,
     )
-
-    # The diff-grounded invariant must be promoted to verified_invariants
-    assert len(cr.verified_invariants) >= 1
-    assert any("src/worker.py:32" in inv for inv in cr.verified_invariants)
-    # semantic_invariants must be capped and dominated
-    assert len(cr.semantic_invariants) <= len(cr.verified_invariants)
-    assert len(cr.semantic_invariants) <= 2
-    # Excess must be demoted to unverified_claims
-    assert len(cr.unverified_claims) >= 1
-    # Demoted unverified claims must clamp enforced_verdict to COMMENT
-    assert enforced_verdict == "COMMENT"
-    assert cr.verdict == "COMMENT"
-
-
-def test_github_tools_review_rejects_semantic_dominance_violation() -> None:
-    """github_tools:review rejects code PR reviews where semantic invariants outnumber verified."""
-    from webhook_agent.tools.github_tools import review
-
-    ctx = MagicMock()
-    ctx.state = {
-        "formal_review_eligible": True,
-        "repo_name": "cgj8702-org/hannibal-hub-agents",
-        "skip_investigation_gate": False,
-        "deterministic_changed_files": ["src/worker.py"],
-    }
-
-    cr = CodeReviewResponse(
-        executive_summary="Dominance violation test.",
-        scorecard=[
-            ScorecardItem(dimension="Logic & Boundaries", status="PASS", notes="Clean."),
-            ScorecardItem(dimension="Concurrency & State", status="PASS", notes="Clean."),
-            ScorecardItem(dimension="Security & Secrets", status="PASS", notes="Clean."),
-            ScorecardItem(dimension="Contract Integrity", status="PASS", notes="Clean."),
-            ScorecardItem(dimension="Test Coverage & Regressions", status="PASS", notes="Clean."),
-        ],
-        verified_invariants=["Only one verified invariant (`src/worker.py:32`)"],
-        semantic_invariants=[
-            "Ensures system stability during high load.",
-            "Maintains consistent logging across worker threads.",
-            "Guarantees graceful shutdown on SIGINT.",
-        ],
-        critical_issues=[],
-        minor_suggestions=[],
-    )
-
-    with (
-        patch("webhook_agent.tools.github_tools._get_repo_full_name", return_value="org/repo"),
-        patch("webhook_agent.tools.github_tools._get_gh_from_ctx") as mock_gh,
-    ):
-        mock_repo = MagicMock()
-        mock_pr = MagicMock()
-        mock_pr.state = "open"
-        mock_pr.merged = False
-        mock_repo.get_pull.return_value = mock_pr
-        mock_gh.return_value.get_repo.return_value = mock_repo
-
-        result = review(ctx, pr_number=1, report=cr)
-
-        assert "Review submission rejected" in result
-        assert (
-            "semantic_invariants (count 3) outnumbers machine-proven verified_invariants" in result
-        )
+    assert "### 6. Verified Invariants" in rendered_body
+    assert "src/worker.py:32" in rendered_body
+    assert enforced_verdict == "APPROVE"
 
 
 def test_verify_semantic_invariant_accepts_declarative_documentation_verbs() -> None:

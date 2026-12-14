@@ -799,20 +799,7 @@ def render_code_review_markdown(
         ]
     )
 
-    # Section 7: Semantic Invariants (Model-Asserted)
-    sem_lines = [f"* {inv}" for inv in review.semantic_invariants]
-    markdown_parts.extend(
-        [
-            "",
-            "---",
-            "",
-            "### 7. Semantic Invariants (Model-Asserted)",
-            "",
-            "\n".join(sem_lines) if sem_lines else "_None recorded._",
-        ]
-    )
-
-    # Section 8: Unverified Claims & Residual Uncertainty
+    # Section 7: Unverified Claims & Residual Uncertainty
     markdown_parts.extend(
         _build_section_8_lines(
             review.unverified_claims,
@@ -865,8 +852,6 @@ def render_code_review_markdown(
         meta["verified_invariants"] = [
             _clean_invariant_display(inv) for inv in review.verified_invariants
         ]
-    if review.semantic_invariants:
-        meta["semantic_invariants"] = list(review.semantic_invariants)
     if review.model:
         meta["model"] = review.model
     rendered_body = defang_images("\n".join(markdown_parts))
@@ -909,7 +894,6 @@ def render_sync_review_markdown(
             "minor_suggestions": [item.model_dump() for item in review.minor_suggestions],
             "risks_and_edge_cases": [item.model_dump() for item in review.risks_and_edge_cases],
             "verified_invariants": list(review.verified_invariants),
-            "semantic_invariants": list(review.semantic_invariants),
             "unverified_claims": list(review.unverified_claims),
             "context_gaps": list(review.context_gaps),
             "model": review.model,
@@ -1059,20 +1043,7 @@ def render_sync_review_markdown(
         ]
     )
 
-    # Section 7: Semantic Invariants (Model-Asserted)
-    sem_lines = [f"* {inv}" for inv in review.semantic_invariants]
-    markdown_parts.extend(
-        [
-            "",
-            "---",
-            "",
-            "### 7. Semantic Invariants (Model-Asserted)",
-            "",
-            "\n".join(sem_lines) if sem_lines else "_None recorded._",
-        ]
-    )
-
-    # Section 8: Residual Uncertainty & Context Gaps
+    # Section 7: Residual Uncertainty & Context Gaps
     markdown_parts.extend(
         _build_section_8_lines(
             review.unverified_claims,
@@ -1134,8 +1105,6 @@ def render_sync_review_markdown(
         meta["verified_invariants"] = [
             _clean_invariant_display(inv) for inv in review.verified_invariants
         ]
-    if review.semantic_invariants:
-        meta["semantic_invariants"] = list(review.semantic_invariants)
     if review.model:
         meta["model"] = review.model
     rendered_body = defang_images("\n".join(markdown_parts))
