@@ -489,34 +489,15 @@ def _finalize_enforced_review(
         enforced_verdict = calculate_strict_verdict(review_obj, emit_log=False)
 
     if diff_for_grounding:
-        is_code_pr = _diff_touches_python(diff_for_grounding)
-
-        if review_obj.semantic_invariants:
-            from webhook_agent.review.grounding import promote_semantic_to_verified
-
-            promoted_v, remaining_s = promote_semantic_to_verified(
-                review_obj.semantic_invariants,
-                diff_for_grounding,
-                changed_paths=changed_paths,
-            )
-            if promoted_v:
-                for pv in promoted_v:
-                    if pv not in review_obj.verified_invariants:
-                        review_obj.verified_invariants.append(pv)
-                review_obj.semantic_invariants = remaining_s
-
         if review_obj.verified_invariants:
             from webhook_agent.review.grounding import partition_invariants
 
-            v_invs, s_invs = partition_invariants(
+            v_invs, _ = partition_invariants(
                 review_obj.verified_invariants,
                 diff_for_grounding,
                 changed_paths=changed_paths,
             )
             review_obj.verified_invariants = v_invs
-            for s in s_invs:
-                if s not in review_obj.semantic_invariants:
-                    review_obj.semantic_invariants.append(s)
 
         if not review_obj.verified_invariants and review_obj.scorecard:
             from webhook_agent.review.grounding import extract_scorecard_invariants
@@ -528,36 +509,6 @@ def _finalize_enforced_review(
             )
             if recovered_invariants:
                 review_obj.verified_invariants = recovered_invariants
-
-        if review_obj.semantic_invariants:
-            from webhook_agent.review.grounding import (
-                filter_and_ground_semantic_invariants,
-            )
-
-            grounded_sem, demoted_claims = filter_and_ground_semantic_invariants(
-                review_obj.semantic_invariants,
-                diff_for_grounding,
-                changed_paths=changed_paths,
-                head_sha=head_sha,
-            )
-            review_obj.semantic_invariants = grounded_sem
-            for dc in demoted_claims:
-                if dc not in review_obj.unverified_claims:
-                    review_obj.unverified_claims.append(dc)
-
-        from webhook_agent.review.grounding import enforce_invariant_dominance
-
-        v_dom, s_dom, demoted_dom = enforce_invariant_dominance(
-            review_obj.verified_invariants,
-            review_obj.semantic_invariants,
-            max_semantic=2,
-            is_code_pr=is_code_pr,
-        )
-        review_obj.verified_invariants = v_dom
-        review_obj.semantic_invariants = s_dom
-        for dd in demoted_dom:
-            if dd not in review_obj.unverified_claims:
-                review_obj.unverified_claims.append(dd)
 
         # Repair model line-number drift BEFORE citation grounding telemetry,
         # inline comment anchoring, Markdown rendering, and JSON metadata serialization

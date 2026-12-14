@@ -398,7 +398,6 @@ def test_prompts_composed_without_contradictions_and_cover_all_sections() -> Non
     for required in (
         "risks_and_edge_cases",
         "verified_invariants",
-        "semantic_invariants",
         "unverified_claims",
         "context_gaps",
         "Late-Round Exception",

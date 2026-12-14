@@ -36,7 +36,6 @@ def test_code_review_renders_all_8_sections_when_empty() -> None:
         minor_suggestions=[],
         risks_and_edge_cases=[],
         verified_invariants=[],
-        semantic_invariants=[],
         unverified_claims=[],
     )
     md = render_code_review_markdown(cr, verdict="APPROVE")
@@ -50,8 +49,8 @@ def test_code_review_renders_all_8_sections_when_empty() -> None:
     assert "#### 🟡 Suggestions & Maintainability\n_None recorded._" in md
     assert "### 5. Potential Risks & Edge Cases\n\n_None recorded._" in md
     assert "### 6. Verified Invariants\n\n_None recorded._" in md
-    assert "### 7. Semantic Invariants (Model-Asserted)\n\n_None recorded._" in md
     assert "### 8. Residual Uncertainty & Context Gaps\n\n_None recorded._" in md
+    assert "Semantic Invariants" not in md
 
 
 def test_sync_review_renders_all_8_sections_when_empty() -> None:
@@ -64,7 +63,6 @@ def test_sync_review_renders_all_8_sections_when_empty() -> None:
         minor_suggestions=[],
         risks_and_edge_cases=[],
         verified_invariants=[],
-        semantic_invariants=[],
         unverified_claims=[],
     )
     md = render_sync_review_markdown(sr, verdict="APPROVE")
@@ -77,8 +75,8 @@ def test_sync_review_renders_all_8_sections_when_empty() -> None:
     assert "#### 🟡 Suggestions & Maintainability\n_None recorded._" in md
     assert "### 5. Potential Risks & Edge Cases\n\n_None recorded._" in md
     assert "### 6. Verified Invariants\n\n_None recorded._" in md
-    assert "### 7. Semantic Invariants (Model-Asserted)\n\n_None recorded._" in md
     assert "### 8. Residual Uncertainty & Context Gaps\n\n_None recorded._" in md
+    assert "Semantic Invariants" not in md
 
 
 def test_section_numbering_invariant_between_full_and_sparse_reviews() -> None:
@@ -102,10 +100,9 @@ def test_section_numbering_invariant_between_full_and_sparse_reviews() -> None:
     pos4 = md.index("### 4. New Findings (Introduced in Update)")
     pos5 = md.index("### 5. Potential Risks & Edge Cases")
     pos6 = md.index("### 6. Verified Invariants")
-    pos7 = md.index("### 7. Semantic Invariants (Model-Asserted)")
     pos8 = md.index("### 8. Residual Uncertainty & Context Gaps")
 
-    assert pos1 < pos2 < pos3 < pos4 < pos5 < pos6 < pos7 < pos8
+    assert pos1 < pos2 < pos3 < pos4 < pos5 < pos6 < pos8
 
 
 def test_legacy_parser_round_trips_persistent_layout() -> None:

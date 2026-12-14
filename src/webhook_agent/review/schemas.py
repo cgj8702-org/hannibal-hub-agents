@@ -506,10 +506,6 @@ class CodeReviewResponse(BaseModel):
         default_factory=list,
         description="Concrete, diff-grounded behavioral guarantees or invariants verified during audit",
     )
-    semantic_invariants: list[str] = Field(
-        default_factory=list,
-        description="High-level architectural, domain, or behavioral guarantees asserted by the model without mechanical line proof",
-    )
     unverified_claims: list[str] = Field(
         default_factory=list,
         description="Claims, residual uncertainty, or hypotheses that could not be fully verified against the diff.",
@@ -597,10 +593,6 @@ class SyncReviewResponse(BaseModel):
     verified_invariants: list[str] = Field(
         default_factory=list,
         description="Concrete, diff-grounded behavioral guarantees or invariants verified during audit",
-    )
-    semantic_invariants: list[str] = Field(
-        default_factory=list,
-        description="High-level architectural, domain, or behavioral guarantees asserted by the model without mechanical line proof",
     )
     unverified_claims: list[str] = Field(
         default_factory=list,
