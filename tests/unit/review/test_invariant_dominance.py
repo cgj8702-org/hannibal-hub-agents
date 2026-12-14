@@ -194,7 +194,7 @@ def test_review_enforcer_dominance_integration() -> None:
 
     pr_mock = MagicMock()
     pr_mock.labels = []
-    _rendered_body, _enforced_verdict, _inline = _finalize_enforced_review(
+    rendered_body, enforced_verdict, _inline = _finalize_enforced_review(
         cr,
         critic_engine=CriticEngine(),
         det_contract_item=None,
@@ -214,6 +214,9 @@ def test_review_enforcer_dominance_integration() -> None:
         is_body_comment=False,
         is_caller_comment=False,
     )
+    assert "### 6. Verified Invariants" in rendered_body
+    assert "src/worker.py:32" in rendered_body
+    assert enforced_verdict == "APPROVE"
 
 
 def test_verify_semantic_invariant_accepts_declarative_documentation_verbs() -> None:

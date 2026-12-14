@@ -120,7 +120,7 @@ Complete steps 1-8 BEFORE selecting `verdict` or writing `executive_summary`:
 7. **unverified_claims** & **context_gaps**:
    - `unverified_claims`: Specific code behaviors or hypotheses you could not verify against the diff or inspected files (blocks `APPROVE`, triggers `COMMENT`). Return `[]` when all touched logic is verified.
    - `context_gaps`: REQUIRED whenever `unverified_claims` is `[]` — state `>= 1` objective audit scope boundary (e.g., offline mocked tests only, runtime GCP services not exercised, omitted lockfiles) without claiming broken behavior (does NOT block `APPROVE`).
-9. **verdict** & **executive_summary**: Choose `verdict` (`APPROVE`, `REQUEST_CHANGES`, `COMMENT`) strictly from Steps 1-8 per Verdict Rules below, then summarize PR goal, verified findings, and rationale in 1-2 concise sentences.
+8. **verdict** & **executive_summary**: Choose `verdict` (`APPROVE`, `REQUEST_CHANGES`, `COMMENT`) strictly from Steps 1-7 per Verdict Rules below, then summarize PR goal, verified findings, and rationale in 1-2 concise sentences.
 
 #### 3b. `SyncReviewResponse` (Synchronization Re-Reviews)
 Follow the same rigor for incremental commits:
@@ -599,7 +599,7 @@ def build_transient_turn_content(event_data: dict[str, Any]) -> str:
             "  4. `scorecard`: Evaluate all 5 dimensions (`Logic & Boundaries`, `Concurrency & State`, `Security & Secrets`, `Contract Integrity`, `Test Coverage & Regressions`) with diff citations—no lazy 'N/A'/'None' notes.\n"
             "  5. `verified_invariants`: REQUIRED (1-4 `path:line` citations with backticked diff quotes or `test_*` references).\n"
             "  6. `unverified_claims` & `context_gaps`: Record any unverified code logic in `unverified_claims` (triggers `COMMENT`), and ALWAYS record `>= 1` scope boundary in `context_gaps` when `unverified_claims` is `[]` (non-blocking).\n"
-            "  8. `verdict` & `executive_summary`/`summary`: Decide strictly from Steps 1-7.\n"
+            "  7. `verdict` & `executive_summary`/`summary`: Decide strictly from Steps 1-6.\n"
             f"After tool inspection completes, submit your formal review via {submit_hint} (`submit_initial_review` / `submit_sync_review`). Keep citations exact `path:line` with backticked diff quotes; avoid `...` inside backticks."
         )
 
