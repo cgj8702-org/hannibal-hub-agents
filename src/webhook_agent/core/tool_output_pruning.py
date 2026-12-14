@@ -69,9 +69,10 @@ def prune_tool_outputs(
             fr = getattr(part, "function_response", None)
             if fr is None:
                 continue
-            if _already_pruned(fr.response):
+            response = getattr(fr, "response", None)
+            if response is None or _already_pruned(response):
                 continue
-            tokens = _estimate_tokens(fr.response)
+            tokens = _estimate_tokens(response)
             if turns_seen <= protect_recent_turns:
                 protected_tokens += tokens
                 continue
@@ -99,16 +100,20 @@ def prune_session_tool_outputs(callback_context: Any) -> PruneResult | None:
     """Prune stale tool outputs from the active session if enabled."""
     if os.environ.get(PRUNE_ENABLED_ENV, "1") == "0":
         return None
-    inv = getattr(callback_context, "_invocation_context", None)
-    session = getattr(inv, "session", None)
-    events = getattr(session, "events", None)
-    if not events:
+    try:
+        inv = getattr(callback_context, "_invocation_context", None)
+        session = getattr(inv, "session", None)
+        events = getattr(session, "events", None)
+        if not events:
+            return None
+        result = prune_tool_outputs(events)
+        if result.pruned_count:
+            logger.info(
+                "Pruned %d stale tool output(s), ~%d tokens reclaimed",
+                result.pruned_count,
+                result.reclaimed_tokens,
+            )
+        return result
+    except Exception as exc:
+        logger.warning("Non-fatal error during tool-output pruning: %s", exc)
         return None
-    result = prune_tool_outputs(events)
-    if result.pruned_count:
-        logger.info(
-            "Pruned %d stale tool output(s), ~%d tokens reclaimed",
-            result.pruned_count,
-            result.reclaimed_tokens,
-        )
-    return result

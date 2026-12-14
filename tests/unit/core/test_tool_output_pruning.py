@@ -75,3 +75,36 @@ def test_prune_tool_outputs_skips_below_reclaim_threshold() -> None:
     )
     assert result.pruned_count == 0
     assert old_read.content.parts[0].function_response.response == {"result": "x" * 3_000}
+
+
+def test_prune_session_tool_outputs_env_and_missing_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """prune_session_tool_outputs respects env disable flag and handles missing session safely."""
+    from webhook_agent.core.tool_output_pruning import (
+        PRUNE_ENABLED_ENV,
+        prune_session_tool_outputs,
+    )
+
+    assert prune_session_tool_outputs(SimpleNamespace()) is None
+    assert prune_session_tool_outputs(SimpleNamespace(_invocation_context=None)) is None
+
+    events = [
+        _user_event("turn 1"),
+        _tool_event("read_file", "x" * 40_000),
+        _user_event("turn 2"),
+        _tool_event("read_file", "y" * 105_000),
+        _user_event("turn 3"),
+        _user_event("turn 4"),
+    ]
+    ctx = SimpleNamespace(
+        _invocation_context=SimpleNamespace(session=SimpleNamespace(events=events))
+    )
+
+    monkeypatch.setenv(PRUNE_ENABLED_ENV, "0")
+    assert prune_session_tool_outputs(ctx) is None
+
+    monkeypatch.delenv(PRUNE_ENABLED_ENV, raising=False)
+    res = prune_session_tool_outputs(ctx)
+    assert res is not None
+    assert res.pruned_count == 1
