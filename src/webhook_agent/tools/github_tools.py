@@ -1067,6 +1067,9 @@ def review(
             grounding_patches = _collect_pr_patches(pr)
 
         diff_text_val = diff_text_from_patches(grounding_patches) if grounding_patches else ""
+        model_marked_unresolved = any(
+            getattr(r, "status", None) == "UNRESOLVED" for r in resolutions_list
+        )
         if is_sync and hasattr(review_obj, "resolutions") and review_obj.resolutions:
             from webhook_agent.github.pr_context import collect_sync_incremental_diff
 
@@ -1089,11 +1092,15 @@ def review(
             body = json.dumps(parsed_data)
 
         if is_sync and not skip_gate:
-            has_unresolved = any(r.status == "UNRESOLVED" for r in resolutions_list)
             all_scorecard_pass = bool(review_obj.scorecard) and all(
                 getattr(s, "status", None) in ("PASS", "N/A") for s in review_obj.scorecard
             )
-            if has_unresolved and all_scorecard_pass and not critical_list and not minor_list:
+            if (
+                model_marked_unresolved
+                and all_scorecard_pass
+                and not critical_list
+                and not minor_list
+            ):
                 invalid_findings.append(
                     "Contradictory sync review: you marked a prior item UNRESOLVED while reporting "
                     "all scorecard dimensions PASS/N/A and 0 critical/minor findings. Either mark "
