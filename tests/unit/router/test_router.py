@@ -424,3 +424,16 @@ def test_router_logs_structured_json_with_trace_and_delivery_context(
         == "projects/cgj8702-webhook-agent/traces/105445aa7843bc8bf206b12000100000"
     )
     assert parsed["logging.googleapis.com/labels"]["delivery_id"] == "deliv-router-42"
+
+
+def test_deploy_router_script_pins_function_base_image_and_quiet() -> None:
+    """Keep scripts/deploy_router.sh aligned with the Cloud Run Function configuration."""
+    script_path = Path(__file__).resolve().parents[3] / "scripts" / "deploy_router.sh"
+    content = script_path.read_text(encoding="utf-8")
+    assert '--source="${REPO_ROOT}/router"' in content
+    assert "--function=github_webhook_router" in content
+    assert (
+        '--base-image="${REGION}-docker.pkg.dev/serverless-runtimes/google-22/runtimes/python313"'
+        in content
+    )
+    assert "--quiet" in content
