@@ -168,13 +168,14 @@ class RateLimitedGemini(Gemini):
         active_tier = _resolve_tier()
         if not getattr(llm_request, "_rate_limit_checked", False):
             estimated_tokens = 0
+            raw_contents = getattr(llm_request, "contents", None)
             try:
-                if self.api_client:
+                if self.api_client and raw_contents:
                     ct_resp = await self.api_client.aio.models.count_tokens(
                         model=model_name,
-                        contents=llm_request.contents,
+                        contents=raw_contents,
                     )
-                    if ct_resp and ct_resp.total_tokens:
+                    if ct_resp is not None and ct_resp.total_tokens is not None:
                         estimated_tokens = int(ct_resp.total_tokens)
             except Exception as exc:
                 logger.debug(

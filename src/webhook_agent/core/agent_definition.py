@@ -103,6 +103,8 @@ __all__ = [
 
 def count_tokens_exact(contents: str | list[Any], model_name: str | None = None) -> int | None:
     """Count input tokens using Google GenAI SDK's client.models.count_tokens()."""
+    if not contents:
+        return 0
     target_model = model_name or get_active_model()
     try:
         client = get_shared_genai_client()
@@ -110,7 +112,7 @@ def count_tokens_exact(contents: str | list[Any], model_name: str | None = None)
             return None
         res = client.models.count_tokens(
             model=target_model,
-            contents=contents if isinstance(contents, list) else [contents],
+            contents=contents,
         )
         return getattr(res, "total_tokens", None)
     except Exception as exc:

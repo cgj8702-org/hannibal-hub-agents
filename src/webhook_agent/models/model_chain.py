@@ -333,7 +333,7 @@ def _count_tokens_exact(text: str, model: str | None = None) -> int:
 
         client = genai.Client(api_key=active_key)
         resp = client.models.count_tokens(model=target_model, contents=text)
-        if resp and resp.total_tokens:
+        if resp is not None and resp.total_tokens is not None:
             return int(resp.total_tokens)
     except Exception as err:
         logger.debug("count_tokens API call failed, using heuristic: %s", err)
