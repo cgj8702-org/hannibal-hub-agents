@@ -111,6 +111,64 @@ async def test_before_model_callback_uses_shared_client(monkeypatch: pytest.Monk
 
 
 @pytest.mark.anyio
+async def test_before_model_callback_skips_count_tokens_on_empty_contents(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from webhook_agent.models.rate_limiter import rpm_waiter
+
+    ctx = MagicMock()
+    ctx.state = {"active_tier": "paid"}
+
+    req = MagicMock()
+    req.contents = []
+    req.model = "gemini-3.8-flash"
+
+    mock_check = AsyncMock()
+    monkeypatch.setattr(rpm_waiter, "check_and_wait", mock_check)
+
+    mock_client = MagicMock()
+    monkeypatch.setattr(
+        "webhook_agent.core.loop_helpers.get_shared_genai_client", lambda: mock_client
+    )
+
+    res = await before_model_callback(ctx, req)
+    assert res is None
+    mock_client.models.count_tokens.assert_not_called()
+    mock_check.assert_awaited_once_with(
+        model="gemini-3.8-flash",
+        estimated_tokens=750,
+        tier="paid",
+    )
+
+
+def test_count_tokens_exact_skips_empty_and_passes_contents(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from webhook_agent.core.agent_definition import count_tokens_exact
+
+    mock_client = MagicMock()
+    mock_resp = MagicMock()
+    mock_resp.total_tokens = 12
+    mock_client.models.count_tokens.return_value = mock_resp
+
+    monkeypatch.setattr(
+        "webhook_agent.core.agent_definition.get_shared_genai_client", lambda: mock_client
+    )
+
+    assert count_tokens_exact([]) == 0
+    assert count_tokens_exact("") == 0
+    mock_client.models.count_tokens.assert_not_called()
+
+    assert count_tokens_exact("hello world", model_name="gemini-3.8-flash") == 12
+    mock_client.models.count_tokens.assert_called_once_with(
+        model="gemini-3.8-flash",
+        contents="hello world",
+    )
+
+
+@pytest.mark.anyio
 async def test_before_model_callback_resolves_model_from_agent_model_object(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

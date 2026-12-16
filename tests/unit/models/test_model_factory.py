@@ -195,6 +195,46 @@ async def test_rate_limited_gemini_calls_count_tokens_when_not_checked(
 
 
 @pytest.mark.anyio
+async def test_rate_limited_gemini_skips_count_tokens_on_empty_contents(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When llm_request.contents is empty/None, count_tokens must not be called."""
+    from collections.abc import AsyncGenerator
+    from typing import Any
+    from unittest.mock import AsyncMock, MagicMock
+
+    from webhook_agent.models.rate_limiter import rpm_waiter
+
+    monkeypatch.setenv("WEBHOOK_TIER", "free")
+    model = RateLimitedGemini(model="gemini-3.5-flash-lite", client_kwargs={"api_key": "test_key"})
+    mock_api_client = MagicMock()
+    mock_api_client.aio.models.count_tokens = AsyncMock()
+    model.api_client = mock_api_client
+
+    mock_check = AsyncMock()
+    monkeypatch.setattr(rpm_waiter, "check_and_wait", mock_check)
+
+    async def mock_super_gen(*args: Any, **kwargs: Any) -> AsyncGenerator[Any]:
+        yield "chunk"
+
+    monkeypatch.setattr(Gemini, "generate_content_async", mock_super_gen)
+
+    llm_request = MagicMock()
+    llm_request.model = "gemini-3.5-flash-lite"
+    llm_request.contents = []
+    del llm_request._rate_limit_checked
+
+    chunks = [chunk async for chunk in model.generate_content_async(llm_request)]
+    assert chunks == ["chunk"]
+    mock_api_client.aio.models.count_tokens.assert_not_called()
+    mock_check.assert_awaited_once_with(
+        model="gemini-3.5-flash-lite",
+        estimated_tokens=1,
+        tier="free",
+    )
+
+
+@pytest.mark.anyio
 async def test_rate_limited_gemini_retries_timeout_and_closes_stalled_generator(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

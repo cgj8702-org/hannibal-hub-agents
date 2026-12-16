@@ -225,13 +225,13 @@ async def before_model_callback(
 
     exact_tokens = len(input_text) // 4 + 500
     used_heuristic = True
-    if exact_tokens > 0:
+    raw_contents = getattr(llm_request, "contents", None)
+    if raw_contents:
         try:
             from webhook_agent.core.loop_helpers import get_shared_genai_client
 
             client = get_shared_genai_client()
             if client:
-                raw_contents = getattr(llm_request, "contents", None) or input_text
                 resp = None
                 aio_models = getattr(getattr(client, "aio", None), "models", None)
                 if aio_models is not None and inspect.iscoroutinefunction(
