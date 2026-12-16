@@ -1151,6 +1151,35 @@ def _execute_agent_event_impl(
             if sc_key in event_data:
                 deterministic_state[sc_key] = event_data[sc_key]
 
+        if policy.mode == Mode.FORMAL_AUDIT and active_diff_text:
+            from webhook_agent.review.decisions_scorecard import (
+                evaluate_scorecard_with_decisions,
+            )
+
+            evaluated_items, escalate_to_adk = await evaluate_scorecard_with_decisions(
+                active_diff_text,
+                deterministic_state,
+            )
+            deterministic_state["decisions_escalate_to_adk"] = escalate_to_adk
+            for sc_key, sc_item in evaluated_items.items():
+                deterministic_state[sc_key] = sc_item.model_dump()
+            if not escalate_to_adk and pr_number:
+                logger.info(
+                    "Decisions API fast-pathing formal audit for %s#%s "
+                    "(all 5 dimensions PASS/N/A >= 0.85 confidence)",
+                    repo_full_name,
+                    pr_number,
+                )
+                results.append(
+                    ActionResult(
+                        tool="decisions_scorecard",
+                        success=True,
+                        detail="fast_path_approved",
+                        data={"scorecard": [s.model_dump() for s in evaluated_items.values()]},
+                    )
+                )
+                return
+
         active_runner = (
             agent._runner if policy.mode == Mode.FORMAL_AUDIT else agent._conversational_runner
         )
