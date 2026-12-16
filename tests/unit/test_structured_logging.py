@@ -336,3 +336,57 @@ def test_processor_skips_redundant_ok_read_tool_logs_while_keeping_failures_and_
     assert any("Agent action [OK] (tool: submit_initial_review)" in m for m in action_msgs)
     assert not any("tool: read_file" in m for m in action_msgs)
     assert not any("tool: run_pytest" in m for m in action_msgs)
+
+
+def test_policy_skip_logs_at_info_not_error(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Intentional writeback policy skips (Mode.IGNORE) log at INFO, not ERROR."""
+    monkeypatch.setenv("ENABLE_AUTOMATIC_PR_REVIEWS", "1")
+    processor = WebhookProcessor()
+
+    results = [
+        ActionResult(
+            tool="plan",
+            success=False,
+            detail="writeback policy: unhandled event: pull_request.edited",
+        )
+    ]
+
+    payload = {
+        "event_name": "pull_request",
+        "action": "opened",
+        "canonical": "pull_request.opened",
+        "delivery_id": "deliv-policy-skip",
+        "repository": {"full_name": "cgj8702-org/hannibal-hub-agents"},
+        "raw_payload": {
+            "action": "opened",
+            "pull_request": {"number": 639, "state": "open", "head": {"sha": "deadbeef1234"}},
+            "repository": {"full_name": "cgj8702-org/hannibal-hub-agents"},
+            "sender": {"login": "test-user"},
+        },
+    }
+
+    with (
+        patch("webhook_agent.processor.load_cached_token", return_value=MagicMock(token="fake")),
+        patch("webhook_agent.processor.Github"),
+        patch("webhook_agent.processor.WebhookAgent") as mock_core_cls,
+        patch(
+            "webhook_agent.events.tier1_router.evaluate_ci", return_value=MagicMock(value="pass")
+        ),
+        patch("webhook_agent.events.tier1_router.last_bot_review_sha", return_value=(False, None)),
+        caplog.at_level(logging.INFO),
+    ):
+        mock_agent = MagicMock()
+        mock_agent.plan_and_execute.return_value = results
+        mock_core_cls.return_value = mock_agent
+        processor.process_event(payload, ci_verified=True)
+
+    policy_records = [
+        r
+        for r in caplog.records
+        if "writeback policy: unhandled event: pull_request.edited" in r.getMessage()
+    ]
+    assert policy_records, "Expected policy skip log record"
+    assert all(r.levelno == logging.INFO for r in policy_records)
