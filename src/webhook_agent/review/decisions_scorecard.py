@@ -20,10 +20,15 @@ from webhook_agent.review.schemas import ScorecardItem
 logger = logging.getLogger("webhook_agent.review.decisions_scorecard")
 
 DECISIONS_MODEL = "gemini-decision-2"
-DECISIONS_REST_URL = (
-    f"https://generativelanguage.googleapis.com/v1beta/models/{DECISIONS_MODEL}:decide"
-)
+DECISIONS_REST_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
 DEFAULT_CONFIDENCE_THRESHOLD = 0.85
+
+SCORECARD_CHOICE_CRITERIA: dict[str, str] = {
+    "PASS": "No defects, regressions, or policy violations found for this dimension.",
+    "WARN": "Minor concern or edge case that warrants human or full-agent attention.",
+    "FAIL": "Clear defect, bug, security issue, or missing required coverage/contract.",
+    "N/A": "Dimension does not apply to the files changed in this diff.",
+}
 
 # Maps execution.py / pre_audit_compiler event_data keys to human-readable dimensions.
 SCORECARD_DIMENSIONS: dict[str, str] = {
@@ -52,16 +57,45 @@ def _coerce_scorecard_item(
     return fallback or ScorecardItem(dimension=dimension, status="UNKNOWN", notes="")
 
 
-def _extract_decision_result(response: Any) -> tuple[str, float, str]:
+def _extract_decision_result(
+    response: Any, question_id: str = "scorecard"
+) -> tuple[str, float, str]:
     """Extract (status, confidence, notes) from SDK or REST decision response."""
     if isinstance(response, dict):
-        status = str(response.get("decision") or response.get("status") or "UNKNOWN").upper()
+        answers = response.get("answers")
+        if isinstance(answers, dict) and question_id in answers:
+            ans = answers[question_id]
+            status = str(ans.get("choice") or ans.get("decision") or "UNKNOWN").upper()
+            confidence = float(ans.get("confidence", 0.0) or 0.0)
+            notes = str(ans.get("rationale") or ans.get("notes") or "")
+            return status, confidence, notes
+        status = str(
+            response.get("choice")
+            or response.get("decision")
+            or response.get("status")
+            or "UNKNOWN"
+        ).upper()
         confidence = float(response.get("confidence", 0.0) or 0.0)
         notes = str(response.get("rationale") or response.get("notes") or "")
         return status, confidence, notes
 
+    answers_attr = getattr(response, "answers", None)
+    if isinstance(answers_attr, dict) and question_id in answers_attr:
+        ans_obj = answers_attr[question_id]
+        if isinstance(ans_obj, dict):
+            return _extract_decision_result(ans_obj, question_id)
+        status = str(
+            getattr(ans_obj, "choice", None) or getattr(ans_obj, "decision", None) or "UNKNOWN"
+        ).upper()
+        confidence = float(getattr(ans_obj, "confidence", 0.0) or 0.0)
+        notes = str(getattr(ans_obj, "rationale", None) or getattr(ans_obj, "notes", None) or "")
+        return status, confidence, notes
+
     status = str(
-        getattr(response, "decision", None) or getattr(response, "status", None) or "UNKNOWN"
+        getattr(response, "choice", None)
+        or getattr(response, "decision", None)
+        or getattr(response, "status", None)
+        or "UNKNOWN"
     ).upper()
     confidence = float(getattr(response, "confidence", 0.0) or 0.0)
     notes = str(getattr(response, "rationale", None) or getattr(response, "notes", None) or "")
@@ -76,33 +110,43 @@ async def _call_decisions_api(
     diff_text: str,
     deterministic_item: ScorecardItem,
 ) -> tuple[str, float, str]:
-    """Call client.decisions.create when available, else v1beta REST :decide."""
-    prompt = (
-        f"Evaluate PR diff for audit dimension '{dimension}'. "
-        f"Deterministic pre-audit status: {deterministic_item.status} "
+    """Call client.decisions.create when available, else v1beta REST /v1beta/decisions."""
+    input_text = (
+        f"Deterministic pre-audit status for '{dimension}': {deterministic_item.status} "
         f"({deterministic_item.notes}).\n\nDiff:\n{diff_text[:12000]}"
     )
+    questions = {
+        "scorecard": {
+            "type": "choice",
+            "instructions": f"Evaluate this PR diff for the '{dimension}' audit dimension.",
+            "criteria": SCORECARD_CHOICE_CRITERIA,
+        }
+    }
     decisions_iface = getattr(client, "decisions", None)
     if decisions_iface is not None and hasattr(decisions_iface, "create"):
         result = await asyncio.to_thread(
             decisions_iface.create,
             model=DECISIONS_MODEL,
-            contents=prompt,
-            options=["PASS", "WARN", "FAIL", "N/A"],
+            input=input_text,
+            questions=questions,
         )
-        return _extract_decision_result(result)
+        return _extract_decision_result(result, "scorecard")
 
     async with httpx.AsyncClient(timeout=20.0) as http_client:
         resp = await http_client.post(
             DECISIONS_REST_URL,
-            params={"key": api_key},
+            headers={
+                "x-goog-api-key": api_key,
+                "Content-Type": "application/json",
+            },
             json={
-                "contents": [{"parts": [{"text": prompt}]}],
-                "options": ["PASS", "WARN", "FAIL", "N/A"],
+                "model": DECISIONS_MODEL,
+                "input": input_text,
+                "questions": questions,
             },
         )
         resp.raise_for_status()
-        return _extract_decision_result(resp.json())
+        return _extract_decision_result(resp.json(), "scorecard")
 
 
 async def evaluate_scorecard_with_decisions(

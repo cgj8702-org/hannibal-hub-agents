@@ -124,48 +124,56 @@ async def classify_pr_fast_path_with_decisions(
         from google import genai
 
         from webhook_agent.models.rate_limiter import get_active_api_key
-        from webhook_agent.review.decisions_scorecard import DECISIONS_MODEL, DECISIONS_REST_URL
+        from webhook_agent.review.decisions_scorecard import (
+            DECISIONS_MODEL,
+            DECISIONS_REST_URL,
+            _extract_decision_result,
+        )
 
         active_client = client or genai.Client(
             api_key=get_active_api_key(),
             http_options={"api_version": "v1beta"},
         )
-        prompt = (
-            "Classify this PR diff as either 'trivial_docs_or_formatting' "
-            "(only docs, comments, markdown, or formatting) or 'needs_full_review'.\n"
-            f"Changed files: {', '.join(changed_files[:50])}\n\n{diff_text[:12000]}"
-        )
-        choices = ["trivial_docs_or_formatting", "needs_full_review"]
+        prompt = f"Changed files: {', '.join(changed_files[:50])}\n\n{diff_text[:12000]}"
+        questions = {
+            "fast_path": {
+                "type": "choice",
+                "instructions": "Classify whether this PR diff is trivial docs/formatting or needs full review.",
+                "criteria": {
+                    "trivial_docs_or_formatting": "Only docs, comments, markdown, or formatting changes.",
+                    "needs_full_review": "Any code, config, dependency, or behavior change.",
+                },
+            }
+        }
 
         decisions_iface = getattr(active_client, "decisions", None)
         if decisions_iface is not None and hasattr(decisions_iface, "create"):
             resp = await asyncio.to_thread(
                 decisions_iface.create,
                 model=DECISIONS_MODEL,
-                contents=prompt,
-                options=choices,
+                input=prompt,
+                questions=questions,
             )
-            choice = str(
-                getattr(resp, "decision", None)
-                or getattr(resp, "choice", None)
-                or "needs_full_review"
-            )
-            confidence = float(getattr(resp, "confidence", 0.0) or 0.0)
+            choice_raw, confidence, _ = _extract_decision_result(resp, "fast_path")
+            choice = choice_raw.lower()
         else:
             api_key = get_active_api_key()
             async with httpx.AsyncClient(timeout=15.0) as http:
                 r = await http.post(
                     DECISIONS_REST_URL,
-                    params={"key": api_key},
+                    headers={
+                        "x-goog-api-key": api_key,
+                        "Content-Type": "application/json",
+                    },
                     json={
-                        "contents": [{"parts": [{"text": prompt}]}],
-                        "options": choices,
+                        "model": DECISIONS_MODEL,
+                        "input": prompt,
+                        "questions": questions,
                     },
                 )
                 r.raise_for_status()
-                data = r.json()
-            choice = str(data.get("decision") or data.get("choice") or "needs_full_review")
-            confidence = float(data.get("confidence", 0.0) or 0.0)
+                choice_raw, confidence, _ = _extract_decision_result(r.json(), "fast_path")
+                choice = choice_raw.lower()
 
         if choice == "trivial_docs_or_formatting" and confidence >= confidence_threshold:
             return (choice, confidence)
