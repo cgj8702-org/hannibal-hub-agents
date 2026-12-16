@@ -138,12 +138,13 @@ async def evaluate_scorecard_with_decisions(
         item = _coerce_scorecard_item(key, deterministic_items.get(key), None)
         updated[key] = item
         if item.status == "FAIL":
-            # Deterministic floor: proven FAIL cannot be overturned.
+            # Deterministic floor: proven FAIL cannot be overturned and must escalate to ADK.
+            escalate_to_adk = True
             continue
         pending_keys.append(key)
 
     if not pending_keys:
-        return updated, False
+        return updated, escalate_to_adk
 
     tasks = [
         _call_decisions_api(
@@ -187,5 +188,7 @@ async def evaluate_scorecard_with_decisions(
             continue
 
         updated[key] = coerced
+        if coerced.status not in {"PASS", "N/A"}:
+            escalate_to_adk = True
 
     return updated, escalate_to_adk

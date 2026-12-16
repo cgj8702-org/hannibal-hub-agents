@@ -5,6 +5,7 @@ Extracted from processor.py as part of Phase 3d modularization.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -137,13 +138,18 @@ async def classify_pr_fast_path_with_decisions(
         choices = ["trivial_docs_or_formatting", "needs_full_review"]
 
         decisions_iface = getattr(active_client, "decisions", None)
-        if decisions_iface is not None:
-            resp = await decisions_iface.create(
+        if decisions_iface is not None and hasattr(decisions_iface, "create"):
+            resp = await asyncio.to_thread(
+                decisions_iface.create,
                 model=DECISIONS_MODEL,
-                input=prompt,
-                questions=[{"type": "choice", "options": choices}],
+                contents=prompt,
+                options=choices,
             )
-            choice = str(getattr(resp, "choice", "needs_full_review"))
+            choice = str(
+                getattr(resp, "decision", None)
+                or getattr(resp, "choice", None)
+                or "needs_full_review"
+            )
             confidence = float(getattr(resp, "confidence", 0.0) or 0.0)
         else:
             api_key = get_active_api_key()
@@ -152,13 +158,13 @@ async def classify_pr_fast_path_with_decisions(
                     DECISIONS_REST_URL,
                     params={"key": api_key},
                     json={
-                        "input": prompt,
-                        "questions": [{"type": "choice", "options": choices}],
+                        "contents": [{"parts": [{"text": prompt}]}],
+                        "options": choices,
                     },
                 )
                 r.raise_for_status()
                 data = r.json()
-            choice = str(data.get("choice") or "needs_full_review")
+            choice = str(data.get("decision") or data.get("choice") or "needs_full_review")
             confidence = float(data.get("confidence", 0.0) or 0.0)
 
         if choice == "trivial_docs_or_formatting" and confidence >= confidence_threshold:
@@ -264,6 +270,7 @@ def evaluate_dependency_fast_path(
 
 
 __all__ = [
+    "classify_pr_fast_path_with_decisions",
     "evaluate_dependency_fast_path",
     "is_base_branch_merge_sync",
 ]

@@ -68,10 +68,29 @@ async def test_deterministic_fail_floor_preserved() -> None:
         client=client,
     )
 
-    assert escalate is False
+    assert escalate is True
     assert client.decisions.create.call_count == 4
     assert updated["deterministic_security_scorecard_item"].status == "FAIL"
     assert updated["deterministic_security_scorecard_item"].notes == "Hardcoded secret detected."
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_decisions_fail_or_warn_escalates_to_adk() -> None:
+    """High-confidence FAIL or WARN from Decisions API escalates to ADK."""
+    client = MagicMock()
+    client.decisions.create.return_value = SimpleNamespace(
+        decision="FAIL",
+        confidence=0.95,
+        rationale="Detected logic defect.",
+    )
+    updated, escalate = await evaluate_scorecard_with_decisions(
+        "diff --git a/a.py b/a.py\n+while True: pass\n",
+        {},
+        client=client,
+    )
+    assert escalate is True
+    assert updated["deterministic_logic_scorecard_item"].status == "FAIL"
 
 
 @pytest.mark.unit
@@ -134,7 +153,7 @@ async def test_rest_fallback_when_sdk_lacks_decisions() -> None:
             client=client,
         )
 
-    assert escalate is False
+    assert escalate is True
     assert mock_http.post.call_count == 5
     assert updated["deterministic_logic_scorecard_item"].status == "WARN"
 
@@ -145,8 +164,8 @@ async def test_classify_pr_fast_path_trivial_docs_high_confidence() -> None:
     from webhook_agent.review.fast_path import classify_pr_fast_path_with_decisions
 
     mock_client = MagicMock()
-    mock_client.decisions.create = AsyncMock(
-        return_value=SimpleNamespace(choice="trivial_docs_or_formatting", confidence=0.95)
+    mock_client.decisions.create.return_value = SimpleNamespace(
+        decision="trivial_docs_or_formatting", confidence=0.95
     )
     label, conf = await classify_pr_fast_path_with_decisions(
         "diff --git a/README.md b/README.md\n+hello",
@@ -163,8 +182,8 @@ async def test_classify_pr_fast_path_low_confidence_escalates() -> None:
     from webhook_agent.review.fast_path import classify_pr_fast_path_with_decisions
 
     mock_client = MagicMock()
-    mock_client.decisions.create = AsyncMock(
-        return_value=SimpleNamespace(choice="trivial_docs_or_formatting", confidence=0.60)
+    mock_client.decisions.create.return_value = SimpleNamespace(
+        decision="trivial_docs_or_formatting", confidence=0.60
     )
     label, conf = await classify_pr_fast_path_with_decisions(
         "diff --git a/README.md b/README.md\n+hello",
@@ -181,7 +200,7 @@ async def test_classify_pr_fast_path_api_error_escalates() -> None:
     from webhook_agent.review.fast_path import classify_pr_fast_path_with_decisions
 
     mock_client = MagicMock()
-    mock_client.decisions.create = AsyncMock(side_effect=RuntimeError("boom"))
+    mock_client.decisions.create.side_effect = RuntimeError("boom")
     label, conf = await classify_pr_fast_path_with_decisions(
         "diff --git a/README.md b/README.md\n+hello",
         ["README.md"],
