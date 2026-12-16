@@ -797,8 +797,16 @@ class WebhookProcessor:
                         "model": ctx.get("model", "unknown"),
                         "delivery_id": ctx["delivery_id"],
                     }
-                    # Failed tool actions emit at ERROR so they surface in Cloud Logging.
-                    log_fn = logger.debug if r.success else logger.error
+                    is_policy_skip = tool_name == "plan" and str(msg).startswith(
+                        "writeback policy:"
+                    )
+                    # Failed tool actions emit at ERROR so they surface in Cloud Logging;
+                    # intentional writeback policy skips (Mode.IGNORE) emit at INFO.
+                    log_fn = (
+                        logger.debug
+                        if r.success
+                        else (logger.info if is_policy_skip else logger.error)
+                    )
                     log_fn(
                         "Agent action [%s]%s: %s [repo=%s, item_id=%s]",
                         status_symbol,
