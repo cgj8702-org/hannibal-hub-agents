@@ -554,7 +554,7 @@ class TestImpactAnalyzer:
             if any(part in skip_dirs for part in path.parts):
                 continue
             if path.name.startswith("test_") or path.name.endswith("_test.py"):
-                discovered.append(str(path.relative_to(self.repo_root)))
+                discovered.append(path.relative_to(self.repo_root).as_posix())
 
         self._repo_test_files_cache = discovered
         return discovered
