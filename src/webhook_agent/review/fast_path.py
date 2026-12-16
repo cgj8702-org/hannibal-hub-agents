@@ -101,6 +101,74 @@ def is_base_branch_merge_sync(gh: Github, repo_name: str, payload: dict[str, Any
         return False
 
 
+async def classify_pr_fast_path_with_decisions(
+    diff_text: str,
+    changed_files: list[str],
+    *,
+    client: Any = None,
+    confidence_threshold: float = 0.85,
+) -> tuple[str, float]:
+    """Classify whether a PR is trivial/docs-only or needs full review via Decisions API.
+
+    Returns:
+        (classification, confidence) where classification is
+        "trivial_docs_or_formatting" or "needs_full_review".
+        Fails closed to ("needs_full_review", 0.0) on low confidence or API errors.
+    """
+    if not diff_text.strip():
+        return ("needs_full_review", 0.0)
+
+    try:
+        import httpx
+        from google import genai
+
+        from webhook_agent.models.rate_limiter import get_active_api_key
+        from webhook_agent.review.decisions_scorecard import DECISIONS_MODEL, DECISIONS_REST_URL
+
+        active_client = client or genai.Client(
+            api_key=get_active_api_key(),
+            http_options={"api_version": "v1beta"},
+        )
+        prompt = (
+            "Classify this PR diff as either 'trivial_docs_or_formatting' "
+            "(only docs, comments, markdown, or formatting) or 'needs_full_review'.\n"
+            f"Changed files: {', '.join(changed_files[:50])}\n\n{diff_text[:12000]}"
+        )
+        choices = ["trivial_docs_or_formatting", "needs_full_review"]
+
+        decisions_iface = getattr(active_client, "decisions", None)
+        if decisions_iface is not None:
+            resp = await decisions_iface.create(
+                model=DECISIONS_MODEL,
+                input=prompt,
+                questions=[{"type": "choice", "options": choices}],
+            )
+            choice = str(getattr(resp, "choice", "needs_full_review"))
+            confidence = float(getattr(resp, "confidence", 0.0) or 0.0)
+        else:
+            api_key = get_active_api_key()
+            async with httpx.AsyncClient(timeout=15.0) as http:
+                r = await http.post(
+                    DECISIONS_REST_URL,
+                    params={"key": api_key},
+                    json={
+                        "input": prompt,
+                        "questions": [{"type": "choice", "options": choices}],
+                    },
+                )
+                r.raise_for_status()
+                data = r.json()
+            choice = str(data.get("choice") or "needs_full_review")
+            confidence = float(data.get("confidence", 0.0) or 0.0)
+
+        if choice == "trivial_docs_or_formatting" and confidence >= confidence_threshold:
+            return (choice, confidence)
+        return ("needs_full_review", confidence)
+    except Exception as exc:
+        logger.debug("Decisions API fast-path classification failed (escalating): %s", exc)
+        return ("needs_full_review", 0.0)
+
+
 def evaluate_dependency_fast_path(
     gh: Github,
     repo_name: str,
