@@ -82,6 +82,8 @@ def _extract_decision_result(
     answers_attr = getattr(response, "answers", None)
     if isinstance(answers_attr, dict) and question_id in answers_attr:
         ans_obj = answers_attr[question_id]
+        if isinstance(ans_obj, dict):
+            return _extract_decision_result(ans_obj, question_id)
         status = str(
             getattr(ans_obj, "choice", None) or getattr(ans_obj, "decision", None) or "UNKNOWN"
         ).upper()
