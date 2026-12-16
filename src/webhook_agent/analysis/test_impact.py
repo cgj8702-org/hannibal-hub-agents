@@ -312,6 +312,7 @@ class TestImpactAnalyzer:
     def __init__(self, repo_root: Path | str | None = None) -> None:
         self.repo_root = Path(repo_root).resolve() if repo_root else Path.cwd().resolve()
         self._test_cache: dict[str, dict[str, set[str]]] = {}
+        self._repo_test_files_cache: list[str] | None = None
 
     def analyze(
         self,
@@ -542,6 +543,22 @@ class TestImpactAnalyzer:
             logger.debug("Failed to inspect test file %s: %s", test_rel_path, exc)
             return {}
 
+    def _discover_repo_test_files(self) -> list[str]:
+        """Discover all Python test files in the repository, cached per analyzer."""
+        if self._repo_test_files_cache is not None:
+            return self._repo_test_files_cache
+
+        skip_dirs = frozenset({".git", ".venv", "venv", "node_modules", "__pycache__", ".tox"})
+        discovered: list[str] = []
+        for path in sorted(self.repo_root.rglob("*.py")):
+            if any(part in skip_dirs for part in path.parts):
+                continue
+            if path.name.startswith("test_") or path.name.endswith("_test.py"):
+                discovered.append(str(path.relative_to(self.repo_root)))
+
+        self._repo_test_files_cache = discovered
+        return discovered
+
     def _inspect_symbol_coverage(
         self,
         sig: SignatureSpec,
@@ -575,6 +592,17 @@ class TestImpactAnalyzer:
         for mod_test in modified_tests:
             if mod_test not in candidate_test_files:
                 test_funcs = self._get_test_functions_for_file(mod_test)
+                for test_citation, symbols in test_funcs.items():
+                    if sym_name in symbols and test_citation not in covering_tests:
+                        covering_tests.append(test_citation)
+
+        # 2.5. Fallback: scan remaining repository test files (e.g. tests in differently named files)
+        if not covering_tests:
+            checked = set(candidate_test_files) | set(modified_tests)
+            for repo_test in self._discover_repo_test_files():
+                if repo_test in checked:
+                    continue
+                test_funcs = self._get_test_functions_for_file(repo_test)
                 for test_citation, symbols in test_funcs.items():
                     if sym_name in symbols and test_citation not in covering_tests:
                         covering_tests.append(test_citation)

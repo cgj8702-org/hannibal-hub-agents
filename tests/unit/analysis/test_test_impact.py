@@ -499,3 +499,40 @@ def test_run_diff_coverage_succeeds_outside_git_repository(
     pct, num_lines = run_diff_coverage(patch_text, coverage_file=cov_xml, repo_root=tmp_path)
     assert pct == 100.0
     assert num_lines == 1
+
+
+def test_repo_wide_test_scan_finds_unmodified_non_matching_test_file(tmp_path: Path) -> None:
+    """Symbols tested in differently named, unmodified repo test files are marked COVERED."""
+    src_dir = tmp_path / "src" / "pkg"
+    src_dir.mkdir(parents=True)
+    src_file = src_dir / "fast_path.py"
+    src_file.write_text("def classify_fast(x: int) -> bool:\n    return x > 0\n", encoding="utf-8")
+
+    tests_dir = tmp_path / "tests" / "unit"
+    tests_dir.mkdir(parents=True)
+    unrelated_test = tests_dir / "test_decisions_scorecard.py"
+    unrelated_test.write_text(
+        "from pkg.fast_path import classify_fast\n\n"
+        "def test_classify_fast_ok() -> None:\n"
+        "    assert classify_fast(1) is True\n",
+        encoding="utf-8",
+    )
+
+    diff = (
+        "diff --git a/src/pkg/fast_path.py b/src/pkg/fast_path.py\n"
+        "--- a/src/pkg/fast_path.py\n"
+        "+++ b/src/pkg/fast_path.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        " def classify_fast(x: int) -> bool:\n"
+        "-    return x > 0\n"
+        "+    return x >= 1\n"
+    )
+
+    analyzer = TestImpactAnalyzer(repo_root=tmp_path)
+    report = analyzer.analyze(["src/pkg/fast_path.py"], diff_text=diff)
+    assert not report.has_uncovered_symbols
+    assert report.covered_count == 1
+    assert any(
+        "tests/unit/test_decisions_scorecard.py::test_classify_fast_ok" in c.covering_tests
+        for c in report.coverages
+    )
