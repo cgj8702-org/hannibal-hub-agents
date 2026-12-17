@@ -17,12 +17,6 @@
     "TPM": "250K",
     "RPD": "20"
   },
-  "Gemini 2.5 Flash": {
-    "Category": "Text-out models",
-    "RPM": "5",
-    "TPM": "250K",
-    "RPD": "20"
-  },
   "Gemini 3 Flash": {
     "Category": "Text-out models",
     "RPM": "5",
@@ -66,12 +60,6 @@
     "RPD": "0"
   },
   "Gemini 2 Flash Lite": {
-    "Category": "Text-out models",
-    "RPM": "0",
-    "TPM": "0",
-    "RPD": "0"
-  },
-  "Gemini 2.5 Pro": {
     "Category": "Text-out models",
     "RPM": "0",
     "TPM": "0",
