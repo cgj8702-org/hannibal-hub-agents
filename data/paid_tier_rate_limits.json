@@ -65,23 +65,11 @@
     "TPM": "2M",
     "RPD": "10K"
   },
-  "Gemini 2.5 Pro": {
-    "Category": "Text-out models",
-    "RPM": "150",
-    "TPM": "2M",
-    "RPD": "1K"
-  },
   "Gemini 3.1 Pro": {
     "Category": "Text-out models",
     "RPM": "25",
     "TPM": "2M",
     "RPD": "250"
-  },
-  "Gemini 2.5 Flash": {
-    "Category": "Text-out models",
-    "RPM": "1K",
-    "TPM": "1M",
-    "RPD": "10K"
   },
   "Gemma 4 26B": {
     "Category": "Other models",
