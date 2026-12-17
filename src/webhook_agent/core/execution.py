@@ -1155,6 +1155,42 @@ def _execute_agent_event_impl(
             from webhook_agent.review.decisions_scorecard import (
                 evaluate_scorecard_with_decisions,
             )
+            from webhook_agent.review.fast_path import classify_pr_fast_path_with_decisions
+
+            fp_label, fp_conf = await classify_pr_fast_path_with_decisions(
+                active_diff_text,
+                changed_files_list,
+            )
+            deterministic_state["decisions_fast_path_label"] = fp_label
+            deterministic_state["decisions_fast_path_confidence"] = fp_conf
+            has_det_fail = any(
+                isinstance(deterministic_state.get(k), dict)
+                and deterministic_state[k].get("status") == "FAIL"
+                for k in (
+                    "deterministic_contract_scorecard_item",
+                    "deterministic_security_scorecard_item",
+                    "deterministic_test_scorecard_item",
+                    "deterministic_concurrency_scorecard_item",
+                    "deterministic_logic_scorecard_item",
+                )
+            )
+            if fp_label == "trivial_docs_or_formatting" and not has_det_fail and pr_number:
+                logger.info(
+                    "Decisions API classified %s#%s as trivial_docs_or_formatting "
+                    "(confidence=%.2f); fast-pathing formal audit",
+                    repo_full_name,
+                    pr_number,
+                    fp_conf,
+                )
+                results.append(
+                    ActionResult(
+                        tool="decisions_fast_path",
+                        success=True,
+                        detail="fast_path_approved",
+                        data={"classification": fp_label, "confidence": fp_conf},
+                    )
+                )
+                return
 
             evaluated_items, escalate_to_adk = await evaluate_scorecard_with_decisions(
                 active_diff_text,
