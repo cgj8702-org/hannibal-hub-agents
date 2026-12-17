@@ -44,5 +44,6 @@ uv run pytest
 
 ## 🔗 Related
 
+<!-- Placeholders below: replace with issue/PR numbers (e.g. Closes #123), or omit this entire section if the PR doesn't reference anything. -->
 - Closes #
 - References #
