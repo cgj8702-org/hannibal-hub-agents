@@ -30,6 +30,39 @@ SCORECARD_CHOICE_CRITERIA: dict[str, str] = {
     "N/A": "Dimension does not apply to the files changed in this diff.",
 }
 
+SCORECARD_DIMENSION_CRITERIA: dict[str, dict[str, str]] = {
+    "Logic & Boundaries": {
+        "PASS": "Control flow, boundary conditions (None/empty/bounds), loop termination, and error handling are sound.",
+        "WARN": "Minor edge case, defensive guard, or silent exception fallback that should be reviewed.",
+        "FAIL": "Clear logic bug, off-by-one, unhandled None/empty input, or unbounded loop.",
+        "N/A": "Diff contains only non-executable documentation, comments, or formatting.",
+    },
+    "Concurrency & State": {
+        "PASS": "Shared mutable state is properly synchronized, async paths avoid blocking I/O, and locks/transactions are preserved.",
+        "WARN": "Potential race condition, uncached shared state, or blocking call in an async path worth checking.",
+        "FAIL": "Removes required locks/transactions, introduces a clear race condition, or deadlocks.",
+        "N/A": "Diff introduces or modifies no concurrent, async, or shared-state code.",
+    },
+    "Security & Secrets": {
+        "PASS": "No hardcoded credentials, secret leaks in URLs/logs, path traversal, or auth/HMAC/policy bypasses.",
+        "WARN": "Minor security hardening concern (e.g., overly broad permissions or missing input sanitization).",
+        "FAIL": "Exposes secrets/API keys, weakens auth/HMAC verification, or introduces injection/traversal.",
+        "N/A": "Diff touches no security-sensitive, auth, secret, or external input handling code.",
+    },
+    "Contract Integrity": {
+        "PASS": "Function signatures, Pydantic/API schemas, exports (__all__), and all modified callers stay consistent.",
+        "WARN": "Minor contract drift, missing export, or optional field mismatch that may affect callers.",
+        "FAIL": "Breaking signature/schema change without updating callers, or violates an explicit API contract.",
+        "N/A": "Diff makes no changes to public interfaces, schemas, or cross-module contracts.",
+    },
+    "Test Coverage & Regressions": {
+        "PASS": "New or modified behavior has meaningful, non-tautological unit test assertions.",
+        "WARN": "Modified executable code lacks direct new test cases or relies on indirect coverage.",
+        "FAIL": "Contains tautological/fraudulent tests, deletes critical assertions, or breaks test invariants.",
+        "N/A": "Diff modifies only documentation, comments, or non-executable assets.",
+    },
+}
+
 # Maps execution.py / pre_audit_compiler event_data keys to human-readable dimensions.
 SCORECARD_DIMENSIONS: dict[str, str] = {
     "deterministic_logic_scorecard_item": "Logic & Boundaries",
@@ -115,11 +148,12 @@ async def _call_decisions_api(
         f"Deterministic pre-audit status for '{dimension}': {deterministic_item.status} "
         f"({deterministic_item.notes}).\n\nDiff:\n{diff_text[:12000]}"
     )
+    criteria = SCORECARD_DIMENSION_CRITERIA.get(dimension, SCORECARD_CHOICE_CRITERIA)
     questions = {
         "scorecard": {
             "type": "choice",
             "instructions": f"Evaluate this PR diff for the '{dimension}' audit dimension.",
-            "criteria": SCORECARD_CHOICE_CRITERIA,
+            "criteria": criteria,
         }
     }
     decisions_iface = getattr(client, "decisions", None)

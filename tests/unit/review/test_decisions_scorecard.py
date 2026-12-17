@@ -208,3 +208,35 @@ async def test_classify_pr_fast_path_api_error_escalates() -> None:
     )
     assert label == "needs_full_review"
     assert conf == 0.0
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_dimension_specific_rubrics_passed_to_decisions_api() -> None:
+    """Each of the 5 scorecard dimensions sends its own tailored rubric criteria."""
+    from webhook_agent.review.decisions_scorecard import (
+        SCORECARD_DIMENSION_CRITERIA,
+        SCORECARD_DIMENSIONS,
+    )
+
+    assert set(SCORECARD_DIMENSIONS.values()) == set(SCORECARD_DIMENSION_CRITERIA.keys())
+
+    client = MagicMock()
+    client.decisions.create.return_value = SimpleNamespace(
+        answers={"scorecard": SimpleNamespace(choice="PASS", confidence=0.95, rationale="OK")}
+    )
+
+    _, escalate = await evaluate_scorecard_with_decisions(
+        "diff --git a/a.py b/a.py\n+x = 1\n",
+        {},
+        client=client,
+    )
+
+    assert escalate is False
+    seen_criteria = [
+        call.kwargs["questions"]["scorecard"]["criteria"]
+        for call in client.decisions.create.call_args_list
+    ]
+    assert len(seen_criteria) == 5
+    for expected_dim in SCORECARD_DIMENSIONS.values():
+        assert SCORECARD_DIMENSION_CRITERIA[expected_dim] in seen_criteria
