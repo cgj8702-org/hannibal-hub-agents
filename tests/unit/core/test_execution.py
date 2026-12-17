@@ -4268,3 +4268,67 @@ def test_execute_agent_event_allows_explicit_slash_review_past_completed_checkpo
         execute_agent_event(agent, event_data, gh_client=MagicMock(), trace_id="trace-1")
         mock_cp.get_checkpoint.assert_called_once()
         mock_cp.save_checkpoint.assert_called_once()
+
+
+def test_submit_decisions_fast_path_review_records_submission_tool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_submit_decisions_fast_path_review submits formal review and records _REVIEW_SUBMISSION_TOOLS."""
+    from unittest.mock import MagicMock
+
+    from webhook_agent.core.execution import (
+        _REVIEW_SUBMISSION_TOOLS,
+        _submit_decisions_fast_path_review,
+    )
+
+    mock_gh = MagicMock()
+    mock_submit = MagicMock(return_value=("Submitted APPROVE", True))
+    monkeypatch.setattr("webhook_agent.core.execution._submit_formal_review", mock_submit)
+
+    results: list[Any] = []
+    ok = _submit_decisions_fast_path_review(
+        gh_client=mock_gh,
+        repo_full_name="cgj8702-org/hannibal-hub-agents",
+        pr_number=647,
+        head_sha="abc123",
+        canonical="pull_request.opened",
+        summary="Trivial docs PR.",
+        scorecard_rows=[{"dimension": "Logic & Boundaries", "status": "N/A", "notes": "Docs only"}],
+        results=results,
+    )
+
+    assert ok is True
+    mock_submit.assert_called_once()
+    assert len(results) == 1
+    assert results[0].tool in _REVIEW_SUBMISSION_TOOLS
+    assert results[0].success is True
+
+
+def test_submit_decisions_fast_path_review_escalates_when_not_submitted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Returns False without appending ActionResult when _submit_formal_review declines."""
+    from unittest.mock import MagicMock
+
+    from webhook_agent.core.execution import _submit_decisions_fast_path_review
+
+    mock_gh = MagicMock()
+    monkeypatch.setattr(
+        "webhook_agent.core.execution._submit_formal_review",
+        MagicMock(return_value=("Already reviewed", False)),
+    )
+
+    results: list[Any] = []
+    ok = _submit_decisions_fast_path_review(
+        gh_client=mock_gh,
+        repo_full_name="cgj8702-org/hannibal-hub-agents",
+        pr_number=647,
+        head_sha="abc123",
+        canonical="pull_request.synchronize",
+        summary="Trivial docs PR.",
+        scorecard_rows=[],
+        results=results,
+    )
+
+    assert ok is False
+    assert results == []

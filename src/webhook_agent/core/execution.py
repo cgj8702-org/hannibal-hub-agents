@@ -415,6 +415,81 @@ async def _execute_adk_runner(
             raise
 
 
+def _submit_decisions_fast_path_review(
+    gh_client: Github | None,
+    repo_full_name: str,
+    pr_number: int | None,
+    head_sha: str,
+    canonical: str,
+    summary: str,
+    scorecard_rows: list[dict[str, Any]],
+    results: list[ActionResult],
+) -> bool:
+    """Submit a formal APPROVE review for Decisions API fast-paths.
+
+    Returns True only when a review was actually submitted via _submit_formal_review
+    and recorded using a _REVIEW_SUBMISSION_TOOLS ActionResult.
+    """
+    if gh_client is None or not pr_number:
+        return False
+
+    try:
+        pr = gh_client.get_repo(repo_full_name).get_pull(int(pr_number))
+        table_lines = "\n".join(
+            f"| **{row.get('dimension', 'Dimension')}** | `{row.get('status', 'PASS')}` | {row.get('notes', '')} |"
+            for row in scorecard_rows
+        )
+        body = (
+            "## 🛡️ Code Review: `APPROVE`\n\n"
+            f"### 1. Executive Summary\n\n{summary}\n\n"
+            "---\n\n"
+            "### 3. Audit Dimension Scorecard\n\n"
+            "| Dimension | Status | Notes |\n"
+            "| :--- | :---: | :--- |\n"
+            f"{table_lines}\n"
+        )
+        status_msg, submitted = _submit_formal_review(
+            pr=pr,
+            body=body,
+            event="APPROVE",
+            target_key=f"{repo_full_name}#{pr_number}",
+            analyzed_sha=head_sha,
+            model_name="gemini-decision-2",
+        )
+        if not submitted:
+            logger.info(
+                "Decisions API fast-path skipped formal writeback for %s#%s (%s); escalating to ADK",
+                repo_full_name,
+                pr_number,
+                status_msg,
+            )
+            return False
+
+        tool_name = (
+            "submit_sync_review"
+            if canonical == "pull_request.synchronize"
+            else "submit_initial_review"
+        )
+        results.append(
+            ActionResult(
+                tool=tool_name,
+                success=True,
+                detail=status_msg,
+                action_result={"verdict": "APPROVE"},
+                data={"scorecard": scorecard_rows},
+            )
+        )
+        return True
+    except Exception as exc:
+        logger.warning(
+            "Decisions API fast-path review submission failed for %s#%s: %s; escalating to ADK",
+            repo_full_name,
+            pr_number,
+            exc,
+        )
+        return False
+
+
 def _submit_deterministic_review(
     gh_client: Github,
     repo_full_name: str,
@@ -1175,22 +1250,31 @@ def _execute_agent_event_impl(
                 )
             )
             if fp_label == "trivial_docs_or_formatting" and not has_det_fail and pr_number:
-                logger.info(
-                    "Decisions API classified %s#%s as trivial_docs_or_formatting "
-                    "(confidence=%.2f); fast-pathing formal audit",
-                    repo_full_name,
-                    pr_number,
-                    fp_conf,
-                )
-                results.append(
-                    ActionResult(
-                        tool="decisions_fast_path",
-                        success=True,
-                        detail="fast_path_approved",
-                        data={"classification": fp_label, "confidence": fp_conf},
+                docs_rows = [
+                    {
+                        "dimension": dim,
+                        "status": "N/A" if dim != "Test Coverage & Regressions" else "PASS",
+                        "notes": f"Classified as trivial_docs_or_formatting (confidence={fp_conf:.2f}).",
+                    }
+                    for dim in (
+                        "Logic & Boundaries",
+                        "Concurrency & State",
+                        "Security & Secrets",
+                        "Contract Integrity",
+                        "Test Coverage & Regressions",
                     )
-                )
-                return
+                ]
+                if _submit_decisions_fast_path_review(
+                    gh_client=gh_client,
+                    repo_full_name=repo_full_name,
+                    pr_number=pr_number,
+                    head_sha=head_sha,
+                    canonical=canonical,
+                    summary=f"Decisions API fast-path approval: trivial docs/formatting change (confidence={fp_conf:.2f}).",
+                    scorecard_rows=docs_rows,
+                    results=results,
+                ):
+                    return
 
             evaluated_items, escalate_to_adk = await evaluate_scorecard_with_decisions(
                 active_diff_text,
@@ -1200,21 +1284,17 @@ def _execute_agent_event_impl(
             for sc_key, sc_item in evaluated_items.items():
                 deterministic_state[sc_key] = sc_item.model_dump()
             if not escalate_to_adk and pr_number:
-                logger.info(
-                    "Decisions API fast-pathing formal audit for %s#%s "
-                    "(all 5 dimensions PASS/N/A >= 0.85 confidence)",
-                    repo_full_name,
-                    pr_number,
-                )
-                results.append(
-                    ActionResult(
-                        tool="decisions_scorecard",
-                        success=True,
-                        detail="fast_path_approved",
-                        data={"scorecard": [s.model_dump() for s in evaluated_items.values()]},
-                    )
-                )
-                return
+                if _submit_decisions_fast_path_review(
+                    gh_client=gh_client,
+                    repo_full_name=repo_full_name,
+                    pr_number=pr_number,
+                    head_sha=head_sha,
+                    canonical=canonical,
+                    summary="Decisions API fast-path approval: all 5 audit dimensions evaluated PASS/N/A with >= 0.85 confidence.",
+                    scorecard_rows=[s.model_dump() for s in evaluated_items.values()],
+                    results=results,
+                ):
+                    return
 
         active_runner = (
             agent._runner if policy.mode == Mode.FORMAL_AUDIT else agent._conversational_runner
