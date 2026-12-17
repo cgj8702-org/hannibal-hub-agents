@@ -628,3 +628,39 @@ async def test_plugins_share_same_guardrail_run_state() -> None:
     assert isinstance(res, dict)
     assert "error" in res
     assert "repeated_failure:repeated_failing_tool" in res["error"]
+
+
+@pytest.mark.asyncio
+async def test_formal_audit_allows_review_submission_after_turn_budget_exceeded() -> None:
+    """submit_initial_review remains callable in FORMAL_AUDIT even after turn_budget_exceeded."""
+    from unittest.mock import MagicMock
+
+    from webhook_agent.core.policy import Mode
+
+    plugin = IterationBudgetPlugin(max_turns=1, max_tool_calls=5)
+    state: dict[str, Any] = {"agent_mode": Mode.FORMAL_AUDIT}
+
+    cb_ctx = MagicMock(invocation_id="inv-1", state=state)
+    llm_req = MagicMock()
+    llm_req.tools_dict = {"read_file": MagicMock(), "submit_initial_review": MagicMock()}
+
+    # Turn 1: ok
+    await plugin.before_model_callback(callback_context=cb_ctx, llm_request=llm_req)
+    # Turn 2: exceeds max_turns=1, strips read_file but keeps submit_initial_review
+    await plugin.before_model_callback(callback_context=cb_ctx, llm_request=llm_req)
+
+    assert "read_file" not in llm_req.tools_dict
+    assert "submit_initial_review" in llm_req.tools_dict
+
+    tool_ctx = MagicMock(invocation_id="inv-1", state=state)
+    submit_tool = MagicMock()
+    submit_tool.name = "submit_initial_review"
+    assert (
+        await plugin.before_tool_callback(tool=submit_tool, tool_args={}, tool_context=tool_ctx)
+        is None
+    )
+
+    read_tool = MagicMock()
+    read_tool.name = "read_file"
+    blocked = await plugin.before_tool_callback(tool=read_tool, tool_args={}, tool_context=tool_ctx)
+    assert blocked is not None and "error" in blocked

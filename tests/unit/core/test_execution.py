@@ -738,10 +738,10 @@ async def test_execute_adk_runner_max_llm_calls_default_and_env(
         emitted_texts=[],
     )
     assert len(captured_run_configs) == 1
-    assert captured_run_configs[0].max_llm_calls == 25
+    assert captured_run_configs[0].max_llm_calls == 30
 
     # Test override
-    monkeypatch.setenv("MAX_AUDITOR_LLM_CALLS", "30")
+    monkeypatch.setenv("MAX_AUDITOR_LLM_CALLS", "40")
     await _execute_adk_runner(
         active_runner=runner,
         user_id="user1",
@@ -752,7 +752,7 @@ async def test_execute_adk_runner_max_llm_calls_default_and_env(
         emitted_texts=[],
     )
     assert len(captured_run_configs) == 2
-    assert captured_run_configs[1].max_llm_calls == 30
+    assert captured_run_configs[1].max_llm_calls == 40
 
 
 def test_agent_plugins_iteration_and_guardrail_budget() -> None:
@@ -764,8 +764,8 @@ def test_agent_plugins_iteration_and_guardrail_budget() -> None:
     agent = WebhookAgent(dry_run=True)
     assert len(agent._app.plugins) == 3
     assert isinstance(agent._app.plugins[0], IterationBudgetPlugin)
-    assert agent._app.plugins[0].max_turns == 20
-    assert agent._app.plugins[0].max_tool_calls == 25
+    assert agent._app.plugins[0].max_turns == 25
+    assert agent._app.plugins[0].max_tool_calls == 35
     assert isinstance(agent._app.plugins[1], GuardrailsPlugin)
     assert agent._app.plugins[1].failure_threshold == 6
     assert agent._app.plugins[1].no_progress_window == 4
