@@ -22,6 +22,8 @@ from google.adk.tools.tool_context import ToolContext
 
 logger = logging.getLogger("webhook_agent.core.guardrails")
 
+_FINAL_SUBMISSION_TOOLS = frozenset({"submit_initial_review", "submit_sync_review"})
+
 GUARDRAIL_STATE_KEYS = (
     "guardrail_turn_count",
     "guardrail_tool_calls_count",
@@ -127,14 +129,20 @@ class IterationBudgetPlugin(BasePlugin):
                 mode,
             )
 
-        # If halt reason is set, perform graceful handoff: strip tools and request final summary
+        # If halt reason is set, perform graceful handoff: strip exploration tools
+        # (keeping final review submission tools in FORMAL_AUDIT so the verdict can still post)
         halt_reason = run.get("halt_reason")
         if halt_reason:
-            if hasattr(llm_request, "tools_dict") and isinstance(llm_request.tools_dict, dict):
-                llm_request.tools_dict.clear()
-
             mode = state.get("agent_mode")
             from webhook_agent.core.policy import Mode
+
+            if hasattr(llm_request, "tools_dict") and isinstance(llm_request.tools_dict, dict):
+                if mode == Mode.FORMAL_AUDIT:
+                    for tname in list(llm_request.tools_dict.keys()):
+                        if tname not in _FINAL_SUBMISSION_TOOLS:
+                            llm_request.tools_dict.pop(tname, None)
+                else:
+                    llm_request.tools_dict.clear()
 
             if mode == Mode.FORMAL_AUDIT:
                 notice = (
@@ -177,6 +185,12 @@ class IterationBudgetPlugin(BasePlugin):
             effective_max_tools = min(10, self.max_tool_calls)
         else:
             effective_max_tools = self.max_tool_calls
+
+        tool_name = getattr(tool, "name", "tool")
+        if tool_name in _FINAL_SUBMISSION_TOOLS and mode == Mode.FORMAL_AUDIT:
+            # Always allow final review submission tools to execute even after exploration
+            # turn/tool budgets are reached.
+            return None
 
         if run["tool_calls"] > effective_max_tools:
             run["halt_reason"] = f"tool_budget_exceeded:{effective_max_tools}"
